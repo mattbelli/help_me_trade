@@ -2,7 +2,7 @@ import { View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 
 import { useReport } from '@/api/queries';
-import { BackRow, ErrorState, Screen, Skeleton, Stack, Text } from '@/components/ui';
+import { BackRow, ErrorState, Screen, Skeleton, Stack } from '@/components/ui';
 import { DocViewer } from '@/features/reports/doc-viewer';
 import { spacing, useColors } from '@/theme';
 
@@ -10,6 +10,12 @@ const MONTHS_SHORT = [
   'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
   'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
 ] as const;
+
+/** `book_deepseek` → `Deep Seek book`-ish: a readable kicker above the title. */
+function kindLabel(kind?: string | null): string | null {
+  if (!kind) return null;
+  return kind.replace(/_/g, ' ');
+}
 
 function fmtDate(iso?: string | null): string | null {
   if (!iso) return null;
@@ -55,15 +61,6 @@ export default function ReportScreen() {
               <Skeleton height={28} width="80%" />
               <Skeleton height={14} width={120} />
             </Stack>
-          ) : report.data ? (
-            <Stack gap={spacing.xs}>
-              <Text variant="title">{report.data.title}</Text>
-              {report.data.generated_at ? (
-                <Text variant="caption" color="textFaint">
-                  {fmtDate(report.data.generated_at.slice(0, 10)) ?? report.data.generated_at}
-                </Text>
-              ) : null}
-            </Stack>
           ) : null}
 
           {/* Break out of the screen's md gutter so the document runs near full-width. */}
@@ -71,6 +68,10 @@ export default function ReportScreen() {
             {report.isLoading ? (
               <Skeleton style={{ flex: 1 }} />
             ) : report.data ? (
+              // The title/dateline live in the document's own masthead, not in
+              // a fixed native header: it scrolls away with the prose instead
+              // of eating a phone's vertical space for the whole read, and the
+              // markdown's leading `# heading` no longer prints twice.
               <DocViewer
                 content={report.data.body}
                 // Unrecognized formats fall back to plain text rather than mis-rendering.
@@ -78,6 +79,13 @@ export default function ReportScreen() {
                   report.data.format === 'html' || report.data.format === 'markdown'
                     ? report.data.format
                     : 'text'
+                }
+                title={report.data.title}
+                kicker={kindLabel(report.data.kind)}
+                stamp={
+                  report.data.generated_at
+                    ? fmtDate(report.data.generated_at.slice(0, 10)) ?? report.data.generated_at
+                    : null
                 }
               />
             ) : null}

@@ -56,9 +56,11 @@ function clamp(v: number, lo: number, hi: number): number {
 export function EquityScrub({
   points,
   height = 144,
+  daily = false,
 }: {
   points: PortfolioHistoryPoint[];
   height?: number;
+  daily?: boolean;
 }) {
   'use no memo'; // React Compiler opt-out, same as SkiaChart: shared-value
   // writes in gesture callbacks trip the compiler's immutability rule.
@@ -82,7 +84,7 @@ export function EquityScrub({
     const span = max - min || 1;
     const dx = width / (n - 1);
     const spanMs = (points[n - 1].timestamp - points[0].timestamp) * 1000;
-    const withClock = spanMs <= 35 * 86_400_000;
+    const withClock = !daily && spanMs <= 35 * 86_400_000;
 
     const line = Skia.Path.Make();
     const ys = new Array<number>(n);
@@ -97,14 +99,16 @@ export function EquityScrub({
       else line.lineTo(x, y);
 
       const d = new Date(p.timestamp * 1000);
-      const md = `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+      const md = daily
+        ? `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`
+        : `${MONTHS[d.getMonth()]} ${d.getDate()}`;
       const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
       const when = withClock ? `${md}  ${hm}` : `${md}, ${d.getFullYear()}`;
       const pl = p.profit_loss;
       const sign = pl > 0 ? '+' : pl < 0 ? '−' : '';
       const pct = p.profit_loss_pct;
       values[i] = usd0(p.equity);
-      subs[i] = `${when} · ${sign}${usd0(Math.abs(pl))} (${sign}${Math.abs(pct).toFixed(2)}%)`;
+      subs[i] = `${when} · ${daily ? 'value ' : ''}${sign}${usd0(Math.abs(pl))} (${sign}${Math.abs(pct).toFixed(2)}%)`;
     }
     const area = line.copy();
     area.lineTo(width, height);
@@ -118,7 +122,7 @@ export function EquityScrub({
       stroke: pnlColor(dir),
       stepX: dx,
     };
-  }, [points, n, width, height, curveTop, curveBottom, colors]);
+  }, [points, n, width, height, curveTop, curveBottom, colors, daily]);
 
   // ── crosshair (long-press scrub) ──
   const crossOn = useSharedValue(0);

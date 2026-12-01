@@ -38,6 +38,7 @@ import { ChartPill } from '@/features/chart/chart-pill';
 import { EpsChart } from '@/features/chart/eps-chart';
 import { useLiveBars } from '@/features/chart/live-bars';
 import { INTERVALS, intervalFor, type IntervalKey } from '@/features/chart/ranges';
+import { OptionsFlowPanel } from '@/features/flow/options-flow-panel';
 import { decodeSymbolParam } from '@/lib/symbol-route';
 import { useFocusSymbol } from '@/state/focused-symbols';
 import { duration, hairline, haptics, radius, spacing, useColors, type Colors } from '@/theme';
@@ -45,6 +46,7 @@ import { duration, hairline, haptics, radius, spacing, useColors, type Colors } 
 const TABS = [
   { key: 'chart', label: 'chart' },
   { key: 'fundamentals', label: 'fundamentals' },
+  { key: 'flow', label: 'flow' },
 ] as const;
 type TabKey = (typeof TABS)[number]['key'];
 
@@ -305,7 +307,7 @@ export default function SymbolDetailScreen() {
                 </Stack>
               </Stack>
             </Animated.View>
-          ) : (
+          ) : tab === 'fundamentals' ? (
             <Animated.View
               entering={FadeIn.duration(duration.fast)}
               style={{ paddingHorizontal: spacing.xl }}
@@ -345,6 +347,10 @@ export default function SymbolDetailScreen() {
 
                 <NewsSection news={ticker.data?.news ?? []} loading={ticker.isLoading} />
               </Stack>
+            </Animated.View>
+          ) : (
+            <Animated.View entering={FadeIn.duration(duration.fast)}>
+              <OptionsFlowPanel symbol={symbol} />
             </Animated.View>
           )}
         </ScrollView>

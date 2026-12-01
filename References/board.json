@@ -10,6 +10,17 @@
  ],
  "cards": [
   {
+   "num": 357,
+   "id": "sync-mobile-xcode-27-schwab-portfolio-sparklines",
+   "title": "Sync mobile Xcode 27, Schwab portfolio, sparklines, Flow tab & doc viewer onto main",
+   "lane": "done",
+   "type": "feature",
+   "priority": "p1",
+   "owner": "agent",
+   "updated_at": "2026-12-01",
+   "notes": "Synced verified Mac mobile Release tree onto main: Xcode 27 scene plugin + RN/Expo patches + tests, Schwab equity curves & trading calendar, full-Globex futures sparklines, symbol Flow tab, threaded inbox notifications, and report document viewer. Built & installed Release onto Matt's iPhone."
+  },
+  {
    "num": 356,
    "id": "round-4-inverted-honesty-gate-ai-chat-research-c",
    "title": "Round 4: Inverted honesty gate, AI/chat/research crash fixes & web/mobile UX bugs",

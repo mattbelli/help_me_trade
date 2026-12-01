@@ -1,0 +1,42 @@
+diff --git a/node_modules/react-native/scripts/replace-rncore-version.js b/node_modules/react-native/scripts/replace-rncore-version.js
+index 98d4798..28fda41 100644
+--- a/node_modules/react-native/scripts/replace-rncore-version.js
++++ b/node_modules/react-native/scripts/replace-rncore-version.js
+@@ -44,14 +44,8 @@ function shouldReplaceRnCoreConfiguration(configuration /*: string */) {
+     }
+   }
+ 
+-  // Assumption: if there is no stored last build, we assume that it was build for debug.
+-  if (!fileExists && configuration === 'Debug') {
+-    console.log(
+-      'No previous build detected, but Debug Configuration. No need to replace React-Core-prebuilt',
+-    );
+-    return false;
+-  }
+-
++  // A pod reinstall can retain Release binaries without their configuration marker.
++  // Restore the requested artifact whenever the installed configuration is unknown.
+   return true;
+ }
+ 
+diff --git a/node_modules/react-native/third-party-podspecs/replace_dependencies_version.js b/node_modules/react-native/third-party-podspecs/replace_dependencies_version.js
+index 66fa888..21d3568 100644
+--- a/node_modules/react-native/third-party-podspecs/replace_dependencies_version.js
++++ b/node_modules/react-native/third-party-podspecs/replace_dependencies_version.js
+@@ -42,14 +42,8 @@ function shouldReplaceRnDepsConfiguration(configuration /*: string */) {
+     }
+   }
+ 
+-  // Assumption: if there is no stored last build, we assume that it was build for debug.
+-  if (!fileExists && configuration === 'Debug') {
+-    console.log(
+-      'No previous build detected, but Debug Configuration. No need to replace RNDeps',
+-    );
+-    return false;
+-  }
+-
++  // A pod reinstall can retain Release binaries without their configuration marker.
++  // Restore the requested artifact whenever the installed configuration is unknown.
+   return true;
+ }
+ 

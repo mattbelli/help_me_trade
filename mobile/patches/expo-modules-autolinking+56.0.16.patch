@@ -1,0 +1,13 @@
+diff --git a/node_modules/expo-modules-autolinking/scripts/ios/precompiled_modules.rb b/node_modules/expo-modules-autolinking/scripts/ios/precompiled_modules.rb
+index 55ee95b..31cb7db 100644
+--- a/node_modules/expo-modules-autolinking/scripts/ios/precompiled_modules.rb
++++ b/node_modules/expo-modules-autolinking/scripts/ios/precompiled_modules.rb
+@@ -1290,7 +1290,7 @@ module Expo
+       def xcframework_switch_script(product_name, xcframeworks_dir, script_path, shared_deps = [])
+         config_detect = <<~SH.chomp
+           CONFIG="release"
+-          if echo "$GCC_PREPROCESSOR_DEFINITIONS" | grep -q "DEBUG=1"; then
++          if [ "$CONFIGURATION" = "Debug" ] || echo "$GCC_PREPROCESSOR_DEFINITIONS" | grep -q "DEBUG=1"; then
+             CONFIG="debug"
+           fi
+         SH

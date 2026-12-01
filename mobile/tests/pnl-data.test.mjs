@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import { dailyPnlAmount, etDate, isCashFlow, monthBounds, moveMonth, rangeStart } from '../src/features/portfolio/pnl-data.ts';
+assert.equal(dailyPnlAmount({realized_avg:'0',realized:'20',net_amount:'500'}),0);
+assert.equal(dailyPnlAmount({realized_avg:null,realized:'-20',net_amount:'500'}),-20);
+assert.equal(dailyPnlAmount({realized_avg:'400',realized:'0',net_amount:'4400'}),400);
+assert.equal(isCashFlow({realized:'0'}),false);
+assert.equal(isCashFlow({net_amount:'500'}),true);
+assert.equal(etDate(new Date('2026-09-22T02:00:00Z')),'2026-09-21');
+assert.equal(etDate(new Date('2026-01-22T04:30:00Z')),'2026-01-21');
+assert.deepEqual(monthBounds('2024-02'),{from:'2024-02-01',to:'2024-02-29'});
+assert.equal(moveMonth('2026-01',-1),'2025-12');
+assert.equal(moveMonth('2026-12',1),'2027-01');
+assert.equal(rangeStart('1W','2026-01-03'),'2025-12-28');
+assert.equal(rangeStart('ALL','2026-09-22'),undefined);
+console.log('12 mobile P&L/date assertions passed');

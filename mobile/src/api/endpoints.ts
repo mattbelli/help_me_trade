@@ -11,12 +11,17 @@ import type {
   FeedNotification,
   HealthStatus,
   MarketAlert,
+  OptionsFlowOrder,
+  OptionsFlowResult,
   PendingProposal,
+  PerformanceDashboard,
   PortfolioHistory,
   PortfolioRange,
   PriceAlert,
   Report,
   ResearchArtifact,
+  SchwabAccountsResult,
+  SchwabEquityCurve,
   Snapshot,
   Strategy,
   TickerInfo,
@@ -31,6 +36,24 @@ export function getHealth(): Promise<HealthStatus> {
 
 export function getSnapshot(): Promise<Snapshot> {
   return apiFetch<Snapshot>('/api/snapshot');
+}
+
+/** Live balances + positions across linked Schwab accounts (real, read-only). */
+export function getSchwabAccounts(refresh = false): Promise<SchwabAccountsResult> {
+  const q = refresh ? '?refresh=true' : '';
+  return apiFetch<SchwabAccountsResult>(`/api/schwab/accounts${q}`);
+}
+
+/** Daily equity curve for a Schwab scope (`schwab_<last4>` or omit / all_real). */
+export function getSchwabEquityCurve(
+  accountId?: string,
+  range: PortfolioRange = '1M',
+): Promise<SchwabEquityCurve> {
+  const params = new URLSearchParams({ range });
+  if (accountId && accountId !== 'all_real') {
+    params.set('account_id', accountId);
+  }
+  return apiFetch<SchwabEquityCurve>(`/api/schwab/equity-curve?${params.toString()}`);
 }
 
 // With account_id (`acct_*` | `all_paper`) serv serves the curve from its own
@@ -57,6 +80,33 @@ export function getDayPnl(accountId: string): Promise<DayPnl> {
   return apiFetch<DayPnl>(
     `/api/performance/day-pnl?account_id=${encodeURIComponent(accountId)}`,
   );
+}
+
+export function getPerformanceDashboard(
+  accountId: string,
+  fromDate?: string,
+  toDate?: string,
+): Promise<PerformanceDashboard> {
+  const params = new URLSearchParams({ account_id: accountId, period: 'custom' });
+  if (fromDate) params.set('from_date', fromDate);
+  if (toDate) params.set('to_date', toDate);
+  return apiFetch<PerformanceDashboard>(`/api/performance/dashboard?${params}`);
+}
+
+/** Recent unusual options-activity for one underlying (OPRA tape perception). */
+export function getOptionsFlow(args: {
+  symbol: string;
+  limit?: number;
+  order?: OptionsFlowOrder;
+  eventType?: string;
+}): Promise<OptionsFlowResult> {
+  const params = new URLSearchParams({
+    limit: String(args.limit ?? 100),
+    order: args.order ?? 'recent',
+    symbol: args.symbol.trim().toUpperCase(),
+  });
+  if (args.eventType) params.set('event_type', args.eventType);
+  return apiFetch<OptionsFlowResult>(`/api/options-flow?${params.toString()}`);
 }
 
 // The active-list endpoints (/api/watchlist GET/POST/DELETE) are intentionally
