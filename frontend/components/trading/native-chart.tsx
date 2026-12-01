@@ -296,6 +296,8 @@ export function NativeChart({
   const appliedPayloadRef = useRef<unknown>(null);
   const staleRefetchPendingRef = useRef(false);
   const staleRefetchLastSecRef = useRef(0);
+  const forceFreshRef = useRef(false);
+  const hiddenAtRef = useRef<number | null>(null);
   // Older-history backfill state for the CURRENT data key: one page in flight
   // at a time; `exhausted` once the vendor says there is nothing older.
   const historyRef = useRef({ key: "", loading: false, exhausted: false });
@@ -801,7 +803,10 @@ export function NativeChart({
     let cancelled = false;
     const key = `${symbol}|${timeframe.value}|${showExt ? "ext" : "rth"}`;
     const keyChanged = dataKeyRef.current !== key;
+    const fresh = !keyChanged && forceFreshRef.current;
+    forceFreshRef.current = false;
     if (keyChanged) {
+      staleRefetchLastSecRef.current = 0;
       setLoading(true);
       setError(null);
     }
@@ -810,6 +815,7 @@ export function NativeChart({
       timeframe: timeframe.value,
       extended: showExt,
       limit: BARS_PAGE,
+      fresh,
     })
       .then((data) => {
         if (cancelled) return;
@@ -820,7 +826,7 @@ export function NativeChart({
         // high / low and, worse, deleted a bar we had rolled over locally. The
         // next tick then re-rolled it open at the CURRENT price, leaving a
         // phantom gap the size of everything that moved since the snapshot.
-        if (!keyChanged && data === appliedPayloadRef.current) {
+        if (!keyChanged && !fresh && data === appliedPayloadRef.current) {
           setError(null);
           return; // nothing new to reconcile — leave the live bars alone
         }
@@ -911,6 +917,29 @@ export function NativeChart({
     }, ms);
     return () => clearInterval(id);
   }, [timeframe.intraday]);
+
+  // Returning to a tab hidden for >15s: live WS frames may have been dropped
+  // or throttled while backgrounded, so bypass client+server TTL caches now.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAtRef.current = Date.now();
+        return;
+      }
+      const hiddenAt = hiddenAtRef.current;
+      hiddenAtRef.current = null;
+      if (
+        hiddenAt != null &&
+        Date.now() - hiddenAt > 15_000 &&
+        pageActiveRef.current
+      ) {
+        forceFreshRef.current = true;
+        setRefreshNonce((n) => n + 1);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
 
   // Popup dismissal: ESC closes both; a pointerdown outside closes the menu
   // (the popover has explicit Cancel — parity with the TV chart's flow).
@@ -1165,19 +1194,22 @@ export function NativeChart({
         showExt,
         memory: volumeMemoryRef.current,
       });
-      // A frame that landed past a hole means bars are missing between the
-      // vendor tail and now (a symbol the hub only just started building, or
-      // a stream hiccup) — ask the vendor for them, once per episode.
-      if (result.kind === "appended" && result.skipped > 0) {
+      // A frame that landed past a hole (or mid-bucket missing :00, or a new
+      // trading day on a daily+ chart) means bars are missing/stale — ask the
+      // vendor for fresh bars now (15s cooldown).
+      if (
+        result.kind === "stale" ||
+        (result.kind === "appended" && result.skipped > 0)
+      ) {
         const nowSec = Math.floor(Date.now() / 1000);
-        const intervalSec = timeframeSeconds(timeframe.value);
-        const cooldownSec = Math.max(2 * intervalSec, 300);
+        const cooldownSec = 15;
         if (
           !staleRefetchPendingRef.current &&
           nowSec - staleRefetchLastSecRef.current >= cooldownSec
         ) {
           staleRefetchPendingRef.current = true;
           staleRefetchLastSecRef.current = nowSec;
+          forceFreshRef.current = true;
           invalidateBars(symbol, {
             timeframe: timeframe.value,
             extended: showExt,

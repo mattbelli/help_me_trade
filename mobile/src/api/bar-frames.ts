@@ -15,6 +15,7 @@ export interface BarFrame {
   low: number;
   close: number;
   volume: number;
+  final?: boolean;
   session?: string; // 'pre' | 'regular' | 'post' | 'overnight'
 }
 
@@ -39,6 +40,7 @@ export function parseBarFrame(raw: unknown, symbol?: string): BarFrame | null {
     low: r.low as number,
     close: r.close as number,
     volume: typeof r.volume === 'number' ? r.volume : 0,
+    final: r.final === true,
     session: typeof r.session === 'string' ? r.session : undefined,
   };
 }

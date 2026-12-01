@@ -214,9 +214,15 @@ function usePriceLabel(vp: SharedValue<Viewport>, frac: number): SharedValue<str
   });
 }
 
-function useTimeLabel(vp: SharedValue<Viewport>, labels: string[], gx: number, paneW: number) {
+function useTimeLabel(
+  vp: SharedValue<Viewport>,
+  seriesSv: SharedValue<Series>,
+  gx: number,
+  paneW: number,
+) {
   const text = useDerivedValue(() => {
     const v = vp.value;
+    const labels = seriesSv.value.axisLbl;
     if (labels.length === 0 || v.cW <= 0) return '';
     const i = Math.round(v.end - (paneW - gx) / v.cW);
     return i >= 0 && i < labels.length ? labels[i] : '';
@@ -305,6 +311,7 @@ export function SkiaChart({
 
   const s = useMemo(() => buildSeries(bars), [bars]);
   const n = bars.length;
+  const lastTime = n > 0 ? bars[n - 1].time : undefined;
 
   const paneW = Math.max(0, width - AXIS_W);
   const paneH = Math.max(0, height - AXIS_H - VOLUME_H);
@@ -316,32 +323,45 @@ export function SkiaChart({
   const visCount = useSharedValue(Math.min(DEFAULT_VISIBLE, Math.max(n, MIN_VISIBLE)));
   const panStart = useSharedValue(0);
   const pinchStart = useSharedValue({ vis: 0, end: 0 });
+  const seriesSv = useSharedValue<Series>(s);
   const liveSv = useSharedValue<number | null>(livePrice ?? null);
   const crossX = useSharedValue(0);
   const crossY = useSharedValue(0);
   const crossOn = useSharedValue(0);
 
   useEffect(() => {
+    seriesSv.value = s;
+  }, [s, seriesSv]);
+
+  useEffect(() => {
     liveSv.value = livePrice ?? null;
   }, [livePrice, liveSv]);
 
-  // Fit on a new series; when the same series grows (a fresh bar), stay pinned
-  // to the right edge if the user was already there.
-  const prev = useRef<{ key: string | undefined; n: number }>({ key: undefined, n: 0 });
+  // Fit on a new series; when the same series grows OR a fixed-size window
+  // shifts forward (same n=300, newer lastTime), stay pinned to the right edge
+  // if the user was already there.
+  const prev = useRef<{ key: string | undefined; n: number; lastTime: string | undefined }>({
+    key: undefined,
+    n: 0,
+    lastTime: undefined,
+  });
   useEffect(() => {
     if (n === 0) return;
     if (resetKey !== prev.current.key) {
       endIdx.value = n - 1;
       visCount.value = Math.min(DEFAULT_VISIBLE, Math.max(n, MIN_VISIBLE));
-    } else if (n !== prev.current.n && endIdx.value >= prev.current.n - 2) {
+    } else if (
+      (n !== prev.current.n || lastTime !== prev.current.lastTime) &&
+      endIdx.value >= prev.current.n - 2
+    ) {
       endIdx.value = n - 1;
     }
-    prev.current = { key: resetKey, n };
-  }, [resetKey, n, endIdx, visCount]);
+    prev.current = { key: resetKey, n, lastTime };
+  }, [resetKey, n, lastTime, endIdx, visCount]);
 
   // ── viewport: clamp pan/zoom + auto-fit the visible price range ──
   const vp = useDerivedValue<Viewport>(() => {
-    const { highs, lows, closes } = s;
+    const { highs, lows, closes } = seriesSv.value;
     const count = closes.length;
     if (count === 0 || paneW <= 0) return { end: 0, vis: 1, cW: 1, min: 0, max: 1 };
     const minVis = Math.min(MIN_VISIBLE, count);
@@ -380,28 +400,28 @@ export function SkiaChart({
   const upBodies = usePathValue((p) => {
     'worklet';
     if (mode !== 'candle') return;
-    addCandles(p, s, vp.value, liveSv.value, true, 'body', paneW, priceTop, priceBottom);
+    addCandles(p, seriesSv.value, vp.value, liveSv.value, true, 'body', paneW, priceTop, priceBottom);
   });
   const dnBodies = usePathValue((p) => {
     'worklet';
     if (mode !== 'candle') return;
-    addCandles(p, s, vp.value, liveSv.value, false, 'body', paneW, priceTop, priceBottom);
+    addCandles(p, seriesSv.value, vp.value, liveSv.value, false, 'body', paneW, priceTop, priceBottom);
   });
   const upWicks = usePathValue((p) => {
     'worklet';
     if (mode !== 'candle') return;
-    addCandles(p, s, vp.value, liveSv.value, true, 'wick', paneW, priceTop, priceBottom);
+    addCandles(p, seriesSv.value, vp.value, liveSv.value, true, 'wick', paneW, priceTop, priceBottom);
   });
   const dnWicks = usePathValue((p) => {
     'worklet';
     if (mode !== 'candle') return;
-    addCandles(p, s, vp.value, liveSv.value, false, 'wick', paneW, priceTop, priceBottom);
+    addCandles(p, seriesSv.value, vp.value, liveSv.value, false, 'wick', paneW, priceTop, priceBottom);
   });
   const linePath = usePathValue((p) => {
     'worklet';
     if (mode !== 'line') return;
     const v = vp.value;
-    const { closes } = s;
+    const { closes } = seriesSv.value;
     const count = closes.length;
     const live = liveSv.value;
     const iLo = Math.max(0, Math.floor(v.end - v.vis));
@@ -418,7 +438,7 @@ export function SkiaChart({
     'worklet';
     if (mode !== 'line') return;
     const v = vp.value;
-    const { closes } = s;
+    const { closes } = seriesSv.value;
     const count = closes.length;
     const live = liveSv.value;
     const iLo = Math.max(0, Math.floor(v.end - v.vis));
@@ -443,14 +463,14 @@ export function SkiaChart({
   const pl2 = usePriceLabel(vp, 2 / 3);
   const pl3 = usePriceLabel(vp, 1);
   const gxs = [0.18, 0.5, 0.82].map((f) => Math.round(paneW * f));
-  const tl0 = useTimeLabel(vp, s.axisLbl, gxs[0], paneW);
-  const tl1 = useTimeLabel(vp, s.axisLbl, gxs[1], paneW);
-  const tl2 = useTimeLabel(vp, s.axisLbl, gxs[2], paneW);
+  const tl0 = useTimeLabel(vp, seriesSv, gxs[0], paneW);
+  const tl1 = useTimeLabel(vp, seriesSv, gxs[1], paneW);
+  const tl2 = useTimeLabel(vp, seriesSv, gxs[2], paneW);
 
   // ── live price line + right-edge tag (hidden by moving offscreen — no churn) ──
   const liveY = useDerivedValue(() => {
     const l = liveSv.value;
-    if (l == null || n === 0) return -1000;
+    if (l == null || seriesSv.value.closes.length === 0) return -1000;
     const y = yFor(l, vp.value, priceTop, priceBottom);
     return y < priceTop - 2 || y > priceBottom + 2 ? -1000 : y;
   });
@@ -463,9 +483,10 @@ export function SkiaChart({
   // ── crosshair (long-press scrub) + OHLC legend ──
   const crossOpacity = useDerivedValue(() => withTiming(crossOn.value, { duration: 90 }));
   const crossIdx = useDerivedValue(() => {
-    if (n === 0) return 0;
+    const count = seriesSv.value.closes.length;
+    if (count === 0) return 0;
     const v = vp.value;
-    return Math.round(clamp(v.end - (paneW - crossX.value) / v.cW, 0, n - 1));
+    return Math.round(clamp(v.end - (paneW - crossX.value) / v.cW, 0, count - 1));
   });
   const crossVx = useDerivedValue(() => xFor(crossIdx.value, vp.value, paneW));
   const crossV1 = useDerivedValue(() => ({ x: crossVx.value, y: 0 }));
@@ -481,17 +502,18 @@ export function SkiaChart({
     return fmtPrice(v.max - t * (v.max - v.min));
   });
   const legendDate = useDerivedValue(() =>
-    crossOn.value ? (s.fullLbl[crossIdx.value] ?? '') : '',
+    crossOn.value ? (seriesSv.value.fullLbl[crossIdx.value] ?? '') : '',
   );
   const legendOhlc = useDerivedValue(() => {
-    if (!crossOn.value || n === 0) return '';
-    const { opens, highs, lows, closes } = s;
+    const { opens, highs, lows, closes } = seriesSv.value;
+    const count = closes.length;
+    if (!crossOn.value || count === 0) return '';
     const i = crossIdx.value;
     const live = liveSv.value;
     let c = closes[i];
     let hi = highs[i];
     let lo = lows[i];
-    if (i === n - 1 && live != null) {
+    if (i === count - 1 && live != null) {
       c = live;
       hi = Math.max(hi, live);
       lo = Math.min(lo, live);
@@ -513,20 +535,22 @@ export function SkiaChart({
       panStart.value = endIdx.value;
     })
     .onUpdate((e) => {
-      if (n === 0) return;
+      const count = seriesSv.value.closes.length;
+      if (count === 0) return;
       const v = vp.value;
       endIdx.value = clamp(
         panStart.value - e.translationX / v.cW,
-        Math.min(v.vis - 1, n - 1),
-        n - 1,
+        Math.min(v.vis - 1, count - 1),
+        count - 1,
       );
     })
     .onEnd((e) => {
-      if (n === 0) return;
+      const count = seriesSv.value.closes.length;
+      if (count === 0) return;
       const v = vp.value;
       endIdx.value = withDecay({
         velocity: -e.velocityX / v.cW,
-        clamp: [Math.min(v.vis - 1, n - 1), n - 1],
+        clamp: [Math.min(v.vis - 1, count - 1), count - 1],
       });
     });
 
@@ -537,16 +561,17 @@ export function SkiaChart({
       pinchStart.value = { vis: v.vis, end: v.end };
     })
     .onUpdate((e) => {
-      if (n === 0 || paneW <= 0) return;
+      const count = seriesSv.value.closes.length;
+      if (count === 0 || paneW <= 0) return;
       const st = pinchStart.value;
-      const minVis = Math.min(MIN_VISIBLE, n);
-      const maxVis = Math.min(Math.max(n, minVis), MAX_VISIBLE);
+      const minVis = Math.min(MIN_VISIBLE, count);
+      const maxVis = Math.min(Math.max(count, minVis), MAX_VISIBLE);
       const newVis = clamp(st.vis / e.scale, minVis, maxVis);
       // Keep the candle under the focal point stationary.
       const offR = (paneW - e.focalX) / paneW;
       const anchor = st.end - offR * st.vis;
       visCount.value = newVis;
-      endIdx.value = clamp(anchor + offR * newVis, Math.min(newVis - 1, n - 1), n - 1);
+      endIdx.value = clamp(anchor + offR * newVis, Math.min(newVis - 1, count - 1), count - 1);
     });
 
   const canCreateAlert = Boolean(onCreateAlertAtPrice) && n > 0;

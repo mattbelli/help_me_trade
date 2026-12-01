@@ -294,6 +294,8 @@ export async function fetchBars(
     /** RFC3339 — return bars strictly before this time (an older page). */
     before?: string;
     extended?: boolean;
+    /** Bypass the server's _BARS_CACHE TTL (subject to its 5s anti-storm floor). */
+    fresh?: boolean;
   },
 ): Promise<BarsResponse> {
   const params = new URLSearchParams({ symbol });
@@ -303,6 +305,7 @@ export async function fetchBars(
   if (options?.extended != null) {
     params.set("extended", options.extended ? "true" : "false");
   }
+  if (options?.fresh) params.set("fresh", "1");
   const res = await apiFetch(`${API_BASE}/api/bars?${params}`);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));

@@ -10,6 +10,17 @@
  ],
  "cards": [
   {
+   "num": 354,
+   "id": "round-2-live-chart-candle-open-anchoring-mobile-",
+   "title": "Round 2: Live chart candle open anchoring + mobile foreground resume (Web & Mobile)",
+   "lane": "done",
+   "type": "bug",
+   "priority": "p0",
+   "owner": "agy",
+   "updated_at": "2026-12-01",
+   "notes": "Fixed mid-bucket and mid-minute candle open shifts, out-of-order print close rewinds, /api/bars fresh=1 TTL bypass (5s floor), mobile limit=300 alignment (eliminating 7-bar cache poison), WS/AppState fresh resume, and SkiaChart seriesSv worklet reactivity."
+  },
+  {
    "num": 353,
    "id": "audit-tier1-security-hardening",
    "title": "Audit Round 1: Tier 1 security lockdown, fail-open breaker fix & active cron/GEX guards",

@@ -1,6 +1,6 @@
 import { useAuth } from '@/auth/auth-context';
 import { focusManager, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 
 import {
   approveProposal,
@@ -191,12 +191,35 @@ export function useWatchlistMarket(symbols: string[] | undefined, opts?: { poll?
   return query;
 }
 
-export function useBars(symbol: string, timeframe = '1Day', days = 180) {
-  const { enabled } = useAuthenticated();
+// Focus-resume / WS-reconnect fresh window for bar queries: when the app returns
+// to foreground or the market WS reconnects, bypass the server's 3-10m
+// _BARS_CACHE TTL (server enforces its own 5s anti-storm floor). Subscribed at
+// module load so it runs before React Query's own focus observers trigger.
+let barsFreshUntilMs = 0;
+let lastFocusState = focusManager.isFocused();
+focusManager.subscribe((focused) => {
+  const isFocused = focused ?? true;
+  if (isFocused && !lastFocusState) {
+    barsFreshUntilMs = Math.max(barsFreshUntilMs, Date.now() + 2_000);
+  }
+  lastFocusState = isFocused;
+});
 
-  return useQuery({
-    queryKey: ['bars', symbol, timeframe, days],
-    queryFn: () => getBars(symbol, timeframe, days),
+export function markBarsNeedFresh(windowMs = 2_000): void {
+  barsFreshUntilMs = Math.max(barsFreshUntilMs, Date.now() + windowMs);
+}
+
+export function useBars(symbol: string, timeframe = '1Day', limit = 300) {
+  const { enabled } = useAuthenticated();
+  const freshNextRef = useRef(false);
+
+  const query = useQuery({
+    queryKey: ['bars', symbol, timeframe, limit],
+    queryFn: () => {
+      const fresh = freshNextRef.current || Date.now() < barsFreshUntilMs;
+      freshNextRef.current = false;
+      return getBars(symbol, timeframe, limit, fresh ? { fresh: true } : undefined);
+    },
     enabled: enabled && Boolean(symbol),
     staleTime: 60_000,
     // Live frames move the forming candle; this reconciles sealed bars with
@@ -207,6 +230,15 @@ export function useBars(symbol: string, timeframe = '1Day', days = 180) {
     // foreground again (focusManager is wired to AppState in _layout).
     refetchOnWindowFocus: 'always',
   });
+
+  const refetch = query.refetch;
+  const refetchFresh = useCallback(() => {
+    if (!enabled || !symbol) return Promise.resolve(undefined);
+    freshNextRef.current = true;
+    return refetch();
+  }, [enabled, symbol, refetch]);
+
+  return { ...query, refetchFresh };
 }
 
 export function useEarningsHistory(symbol: string, n = 6, enabledOverride = true) {
