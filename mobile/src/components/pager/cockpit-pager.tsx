@@ -12,7 +12,7 @@ import { View } from 'react-native';
 import PagerView from 'react-native-pager-view';
 import { useQueryClient } from '@tanstack/react-query';
 
-import { usePendingProposals, useWatchlists } from '@/api/queries';
+import { markBarsNeedFresh, usePendingProposals, useWatchlists } from '@/api/queries';
 import { useMarketWs, type QuoteUpdate } from '@/api/use-market-ws';
 import type { WatchlistMarket } from '@/api/types';
 import { TabBar, type TabDef } from '@/components/nav/tab-bar';
@@ -165,8 +165,10 @@ export function CockpitPager() {
 
   const catchUpAfterConnect = useCallback(() => {
     refreshPriceAlerts();
+    markBarsNeedFresh();
+    void qc.invalidateQueries({ queryKey: ['bars'] });
     void refreshNotifications();
-  }, [refreshNotifications, refreshPriceAlerts]);
+  }, [qc, refreshNotifications, refreshPriceAlerts]);
 
   useEffect(
     () => () => {

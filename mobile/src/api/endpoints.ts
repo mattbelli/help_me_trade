@@ -93,13 +93,17 @@ export function getWatchlistMarket(
 export function getBars(
   symbol: string,
   timeframe = '1Day',
-  days = 180,
+  limit = 300,
+  opts?: { fresh?: boolean },
 ): Promise<{ symbol: string; timeframe: string; bars: Bar[] }> {
   const params = new URLSearchParams({
     symbol,
     timeframe,
-    days: String(days),
+    limit: String(limit),
   });
+  if (opts?.fresh) {
+    params.set('fresh', '1');
+  }
   return apiFetch<{ symbol: string; timeframe: string; bars: Bar[] }>(
     `/api/bars?${params.toString()}`,
   );

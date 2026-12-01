@@ -31,14 +31,18 @@ export type BarFrame = {
 
 export type ApplyResult =
   | { kind: "ignored" }
+  | { kind: "stale" }
   | { kind: "replaced"; index: number }
   | { kind: "appended"; index: number; skipped: number };
 
 /**
- * Caller-owned memory for coarse-bucket volume roll-up. `base` is the bar's
+ * Caller-owned memory for coarse-bucket roll-up. `base` is the bar's
  * volume when frames first touched this bucket (the vendor's figure, which may
  * already include the minute/day in progress at that moment); per frame time
- * we keep the first and latest volume seen. Reset it to null whenever a fetched
+ * we keep the first and latest volume seen. Also tracks whether the forming
+ * coarse bucket's open came from its true start minute (`frame.time === bucket`)
+ * and the latest constituent frame timestamp so late older frames widen
+ * high/low without rewinding close backward. Reset to null whenever a fetched
  * payload replaces the bars — the new base then includes everything summed so
  * far, and summing on top would double count.
  */
@@ -46,6 +50,11 @@ export type VolumeMemory = {
   bucket: number;
   base: number;
   seen: Map<number, { first: number; latest: number }>;
+  openFromStart?: boolean;
+  liveAppended?: boolean;
+  startFinalized?: boolean;
+  earliestFrameTime?: number;
+  latestFrameTime?: number;
 };
 export type VolumeMemoryRef = { current: VolumeMemory | null };
 
@@ -150,9 +159,13 @@ export function applyBarFrame(
     // symbol — sends none, so /ES's daily candle sat frozen from the open while
     // the header price ticked. The vendor owns where a daily bucket STARTS
     // (04:00Z equities, 05:00Z futures), so a minute only ever widens the bar
-    // the vendor already opened; the next one arrives with the refetch.
-    if (frame.time < last.time || frame.time >= last.time + interval) {
+    // the vendor already opened; a regular-session minute on a newer day
+    // signals `stale` so the chart refetches fresh vendor bars immediately.
+    if (frame.time < last.time) {
       return { kind: "ignored" };
+    }
+    if (frame.time >= last.time + interval) {
+      return { kind: "stale" };
     }
     bucket = last.time;
   } else if (isMinute) {
@@ -178,26 +191,110 @@ export function applyBarFrame(
   }
 
   if (bucket === last.time) {
+    const prevMem = opts.memory.current?.bucket === bucket ? opts.memory.current : null;
     if (exact) {
-      bars[lastIndex] = toBar(frame);
+      if (prevMem?.startFinalized && !frame.final) {
+        return { kind: "ignored" };
+      }
+      if (frame.final || prevMem?.liveAppended) {
+        // Official vendor bar (`final: true`) or our own live-appended bucket:
+        // adopt the frame wholesale (vendor truth or out-of-order earlier open).
+        bars[lastIndex] = toBar(frame);
+        if (frame.final) {
+          opts.memory.current = {
+            bucket,
+            base: 0,
+            seen: new Map(),
+            openFromStart: true,
+            liveAppended: prevMem?.liveAppended ?? false,
+            startFinalized: true,
+            earliestFrameTime: frame.time,
+            latestFrameTime: frame.time,
+          };
+        }
+      } else {
+        // Non-final print frame over a vendor-fetched bar: the hub may have
+        // subscribed mid-minute, so preserve the vendor's open/wicks and only
+        // widen high/low/volume + take the live close until `final: true` lands.
+        widen(last, frame, true);
+        if (frame.volume > last.volume) last.volume = frame.volume;
+      }
       return { kind: "replaced", index: lastIndex };
     }
-    widen(last, frame);
-    last.volume = rollupVolume(opts.memory, bucket, frame, last.volume);
+    const prevLatest = prevMem?.latestFrameTime;
+    const isStartMinute = opts.intraday && isMinute && frame.time === bucket;
+    const shouldAdoptStartOpen =
+      isStartMinute &&
+      (frame.final ||
+        prevMem?.openFromStart === false ||
+        (prevMem?.liveAppended === true && !prevMem.startFinalized));
+    if (shouldAdoptStartOpen) {
+      // Official :00 vendor bar, late :00 filling a provisional mid-bucket open,
+      // or an earlier-print update to a live-appended :00 open.
+      last.open = frame.open;
+      if (frame.open > last.high) last.high = frame.open;
+      if (frame.open < last.low) last.low = frame.open;
+    }
+    const updateClose = prevLatest == null || frame.time >= prevLatest;
+    widen(last, frame, updateClose);
+    const rolled = rollupVolume(opts.memory, bucket, frame, last.volume);
+    last.volume = rolled.volume;
+    if (shouldAdoptStartOpen || prevMem === null) {
+      rolled.mem.openFromStart = true;
+    }
+    if (isStartMinute && frame.final) {
+      rolled.mem.startFinalized = true;
+    }
+    if (rolled.mem.earliestFrameTime == null || frame.time < rolled.mem.earliestFrameTime) {
+      rolled.mem.earliestFrameTime = frame.time;
+    }
+    if (rolled.mem.latestFrameTime == null || frame.time > rolled.mem.latestFrameTime) {
+      rolled.mem.latestFrameTime = frame.time;
+    }
     return { kind: "replaced", index: lastIndex };
   }
 
   // Past the tail: one bar in the bucket containing the frame.
-  const skipped =
-    exact || isMinute ? Math.round((bucket - last.time) / interval) - 1 : 0;
+  let skipped =
+    exact || isMinute
+      ? Math.max(0, Math.round((bucket - last.time) / interval) - 1)
+      : 0;
   const fresh = toBar(frame);
   fresh.time = bucket;
   if (!exact) {
+    const midBucket = opts.intraday && isMinute && frame.time > bucket;
+    if (midBucket) {
+      // Mid-bucket start (missing the :00 opening minute): anchor provisionally
+      // to prior bar close and report a gap so the chart fetches fresh bars.
+      fresh.open = last.close;
+      fresh.high = Math.max(frame.high, last.close);
+      fresh.low = Math.min(frame.low, last.close);
+      skipped = Math.max(1, skipped);
+    }
     opts.memory.current = null; // memory belongs to the forming bucket only
-    fresh.volume = rollupVolume(opts.memory, bucket, frame, 0);
+    const rolled = rollupVolume(opts.memory, bucket, frame, 0);
+    fresh.volume = rolled.volume;
+    if (opts.intraday && isMinute) {
+      rolled.mem.openFromStart = !midBucket;
+    }
+    rolled.mem.liveAppended = true;
+    rolled.mem.startFinalized = !midBucket && frame.final;
+    rolled.mem.earliestFrameTime = frame.time;
+    rolled.mem.latestFrameTime = frame.time;
+  } else {
+    opts.memory.current = {
+      bucket,
+      base: 0,
+      seen: new Map(),
+      openFromStart: true,
+      liveAppended: true,
+      startFinalized: frame.final,
+      earliestFrameTime: frame.time,
+      latestFrameTime: frame.time,
+    };
   }
   bars.push(fresh);
-  return { kind: "appended", index: lastIndex + 1, skipped: Math.max(0, skipped) };
+  return { kind: "appended", index: lastIndex + 1, skipped };
 }
 
 function toBar(f: BarFrame): EngineBar {
@@ -211,10 +308,10 @@ function toBar(f: BarFrame): EngineBar {
   };
 }
 
-function widen(bar: EngineBar, f: BarFrame): void {
+function widen(bar: EngineBar, f: BarFrame, updateClose = true): void {
   if (f.high > bar.high) bar.high = f.high;
   if (f.low < bar.low) bar.low = f.low;
-  bar.close = f.close;
+  if (updateClose) bar.close = f.close;
 }
 
 /**
@@ -231,7 +328,7 @@ function rollupVolume(
   bucket: number,
   f: BarFrame,
   current: number,
-): number {
+): { volume: number; mem: VolumeMemory } {
   let m = memory.current;
   if (!m || m.bucket !== bucket) {
     m = { bucket, base: current, seen: new Map() };
@@ -247,5 +344,5 @@ function rollupVolume(
     // Only a non-zero base can already contain the first-seen frame's start.
     sum += t === firstTime && m.base > 0 ? r.latest - r.first : r.latest;
   }
-  return sum;
+  return { volume: sum, mem: m };
 }

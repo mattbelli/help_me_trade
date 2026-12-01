@@ -250,7 +250,7 @@ export class ChartEngine {
   ): ApplyResult {
     const atRightEdge = this.vp.rightEdgeIndex >= this.bars.length - 1;
     const result = applyBarFrame(this.bars, frame, opts);
-    if (result.kind === "ignored") return result;
+    if (result.kind === "ignored" || result.kind === "stale") return result;
     if (result.kind === "appended" && atRightEdge) {
       this.vp = clampViewport(
         { barSpacing: this.vp.barSpacing, rightEdgeIndex: this.vp.rightEdgeIndex + 1 },

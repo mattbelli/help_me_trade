@@ -43,6 +43,8 @@ export type BarsQuery = {
   limit: number;
   /** RFC3339 — an older page strictly before this time. */
   before?: string;
+  /** Bypass client + server TTL caches (sends `fresh=1` to `/api/bars`). */
+  fresh?: boolean;
 };
 
 // The ext flag is part of the key: an ext-inclusive series and an RTH-only series
@@ -77,12 +79,15 @@ export async function fetchBarsCached(
   const key = keyOf(symbol, q);
   const ttl = q.before ? OLDER_PAGE_TTL_MS : (TTL_MS[q.timeframe] ?? DEFAULT_TTL_MS);
 
-  const entry = cache.get(key);
-  if (entry && Date.now() - entry.fetchedAt < ttl) {
-    return entry.data;
+  if (!q.fresh) {
+    const entry = cache.get(key);
+    if (entry && Date.now() - entry.fetchedAt < ttl) {
+      return entry.data;
+    }
   }
 
-  const existing = inflight.get(key);
+  const inflightKey = q.fresh ? `${key}|fresh` : key;
+  const existing = inflight.get(inflightKey);
   if (existing) return existing;
 
   const promise = fetchBars(symbol, q)
@@ -92,9 +97,9 @@ export async function fetchBarsCached(
       return data;
     })
     .finally(() => {
-      inflight.delete(key);
+      inflight.delete(inflightKey);
     });
-  inflight.set(key, promise);
+  inflight.set(inflightKey, promise);
   return promise;
 }
 

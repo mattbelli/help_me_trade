@@ -1,5 +1,5 @@
-import { useCallback, useMemo, useState } from 'react';
-import { ScrollView, View } from 'react-native';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AppState, ScrollView, View } from 'react-native';
 import Animated, { FadeIn } from 'react-native-reanimated';
 import { Image } from 'expo-image';
 import { useLocalSearchParams, useRouter } from 'expo-router';
@@ -62,11 +62,39 @@ export default function SymbolDetailScreen() {
   const iv = intervalFor(interval);
   const market = useWatchlistMarket(symbol ? [symbol] : undefined);
   const quote = symbol ? market.data?.quotes[symbol] : undefined;
-  const bars = useBars(symbol, iv.timeframe, iv.days);
+  const bars = useBars(symbol, iv.timeframe, iv.limit);
   useFocusSymbol(symbol);
-  const chartBars = useLiveBars(symbol, bars.data?.bars, iv.timeframe, bars.refetch);
-  // Today's daily bar for "Open" — tiny fetch, cached separately from the chart.
-  const dailyBars = useBars(symbol, '1Day', 7);
+  const chartBars = useLiveBars(
+    symbol,
+    bars.data?.bars,
+    iv.timeframe,
+    bars.refetchFresh,
+    bars.dataUpdatedAt,
+  );
+  // Today's daily bar for "Open" — shares the 1Day limit=300 cache key with the
+  // default 1D chart so it never poisons the server's (sym, 1Day, ext) store
+  // with a short 7-bar window and avoids a duplicate fetch on 1D.
+  const dailyBars = useBars(symbol, '1Day', 300);
+
+  // Foreground resume on an already-open symbol chart: pull fresh vendor bars
+  // immediately even if focusManager raced the WS reconnect.
+  const refetchBarsFresh = bars.refetchFresh;
+  const refetchDailyFresh = dailyBars.refetchFresh;
+  const chartTimeframe = iv.timeframe;
+  useEffect(() => {
+    let wasActive = AppState.currentState === 'active';
+    const sub = AppState.addEventListener('change', (status) => {
+      const isActive = status === 'active';
+      if (isActive && !wasActive) {
+        void refetchBarsFresh();
+        if (chartTimeframe !== '1Day') {
+          void refetchDailyFresh();
+        }
+      }
+      wasActive = isActive;
+    });
+    return () => sub.remove();
+  }, [refetchBarsFresh, refetchDailyFresh, chartTimeframe]);
   const ticker = useTicker(symbol);
   const earnings = useEarningsHistory(symbol, 6, tab === 'fundamentals');
   const alerts = usePriceAlerts(symbol);

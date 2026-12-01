@@ -147,6 +147,42 @@ describe("applyBarFrame — 1Min chart", () => {
     expect(bars[2]).toEqual({ time: T0, open: 99.6, high: 100.4, low: 99.4, close: 100.3, volume: 40 });
   });
 
+  it("preserves vendor open/wicks when a non-final mid-minute frame hits a fetched bar, until final:true lands", () => {
+    const bars = minuteBars(); // bars[2]: open 99.6, high 100, low 99.4, close 99.9, vol 4
+    const o = opts1();
+    // Hub just subscribed at :35 and only saw a print at 99.85 (non-final).
+    applyBarFrame(
+      bars,
+      frame({ time: T0, open: 99.85, high: 99.85, low: 99.85, close: 99.85, volume: 2, final: false }),
+      o,
+    );
+    expect(bars[2]).toEqual({ time: T0, open: 99.6, high: 100, low: 99.4, close: 99.85, volume: 4 });
+    // Official vendor b/u bar replaces wholesale.
+    applyBarFrame(
+      bars,
+      frame({ time: T0, open: 99.55, high: 100.1, low: 99.35, close: 99.95, volume: 18, final: true }),
+      o,
+    );
+    expect(bars[2]).toEqual({ time: T0, open: 99.55, high: 100.1, low: 99.35, close: 99.95, volume: 18 });
+  });
+
+  it("lets out-of-order earlier print update open on a live-appended 1Min bar", () => {
+    const bars = minuteBars();
+    const o = opts1();
+    applyBarFrame(
+      bars,
+      frame({ time: T0 + MIN, open: 100.2, high: 100.3, low: 100.1, close: 100.25, volume: 5, final: false }),
+      o,
+    );
+    applyBarFrame(
+      bars,
+      frame({ time: T0 + MIN, open: 99.95, high: 100.3, low: 99.95, close: 100.25, volume: 9, final: false }),
+      o,
+    );
+    expect(bars[3].open).toBe(99.95);
+    expect(bars[3].low).toBe(99.95);
+  });
+
   it("appends the next minute opening at the FRAME's open — a real print, no fabricated continuation", () => {
     const bars = minuteBars();
     const r = applyBarFrame(bars, frame({ time: T0 + MIN, open: 100.1, high: 100.2, low: 100, close: 100.2, volume: 3 }), opts1());
@@ -211,15 +247,108 @@ describe("applyBarFrame — 5Min chart rolls minutes up", () => {
     expect(bars[1]).toMatchObject({ high: 100.6, low: 99.3, close: 100.3, volume: 45 });
   });
 
-  it("opens the next 5-minute bucket at the minute's open, volume from scratch", () => {
+  it("opens the next 5-minute bucket at the :00 minute's open, volume from scratch", () => {
     const bars = fiveBars();
     const o = opts5();
-    const r = applyBarFrame(bars, frame({ time: T0 + FIVE + MIN, open: 100.2, high: 100.3, low: 100.1, close: 100.25, volume: 8 }), o);
+    const r = applyBarFrame(
+      bars,
+      frame({ time: T0 + FIVE, open: 100.2, high: 100.3, low: 100.1, close: 100.25, volume: 8 }),
+      o,
+    );
     expect(r).toEqual({ kind: "appended", index: 2, skipped: 0 });
     expect(bars[2]).toEqual({ time: T0 + FIVE, open: 100.2, high: 100.3, low: 100.1, close: 100.25, volume: 8 });
+    expect(o.memory.current?.openFromStart).toBe(true);
     applyBarFrame(bars, frame({ time: T0 + FIVE + 2 * MIN, close: 100.5, high: 100.5, low: 100.2, volume: 4 }), o);
     expect(bars[2].volume).toBe(12);
     expect(bars[2].high).toBe(100.5);
+  });
+
+  it("mid-bucket 5Min append (:02) anchors open to last.close, widens high/low, and signals skipped >= 1", () => {
+    const bars = fiveBars(); // bars[1].close === 99.9
+    const o = opts5();
+    const r = applyBarFrame(
+      bars,
+      frame({ time: T0 + FIVE + 2 * MIN, open: 101.2, high: 101.5, low: 101.0, close: 101.4, volume: 8 }),
+      o,
+    );
+    expect(r).toEqual({ kind: "appended", index: 2, skipped: 1 });
+    expect(bars[2]).toEqual({
+      time: T0 + FIVE,
+      open: 99.9, // anchored to prior bar's close
+      high: 101.5,
+      low: 99.9, // widened down to include prior close
+      close: 101.4,
+      volume: 8,
+    });
+    expect(o.memory.current?.openFromStart).toBe(false);
+  });
+
+  it("late :00 vendor bar updates open cleanly without rewinding close from a later minute", () => {
+    const bars = fiveBars();
+    const o = opts5();
+    // Mid-bucket :02 opens the 5Min candle provisionally at 99.9, close at 101.4.
+    applyBarFrame(
+      bars,
+      frame({ time: T0 + FIVE + 2 * MIN, open: 101.2, high: 101.5, low: 101.0, close: 101.4, volume: 8 }),
+      o,
+    );
+    // Official :00 bar arrives afterwards with open 100.1, low 99.5, close 100.3.
+    const r = applyBarFrame(
+      bars,
+      frame({ time: T0 + FIVE, open: 100.1, high: 100.4, low: 99.5, close: 100.3, volume: 12, final: true }),
+      o,
+    );
+    expect(r).toEqual({ kind: "replaced", index: 2 });
+    expect(bars[2].open).toBe(100.1);
+    expect(bars[2].low).toBe(99.5);
+    expect(bars[2].high).toBe(101.5);
+    expect(bars[2].close).toBe(101.4); // NOT rewound to :00's close
+    expect(o.memory.current?.openFromStart).toBe(true);
+  });
+
+  it("late :01 vendor bar arriving after :03 widens high/low without rewinding close", () => {
+    const bars = fiveBars();
+    const o = opts5();
+    applyBarFrame(
+      bars,
+      frame({ time: T0 + 3 * MIN, open: 100.2, high: 100.6, low: 100.1, close: 100.5, volume: 10 }),
+      o,
+    );
+    expect(bars[1].close).toBe(100.5);
+    // Late :01 vendor bar has wider high/low but an older close (99.7).
+    const r = applyBarFrame(
+      bars,
+      frame({ time: T0 + MIN, open: 99.6, high: 100.9, low: 99.2, close: 99.7, volume: 15, final: true }),
+      o,
+    );
+    expect(r).toEqual({ kind: "replaced", index: 1 });
+    expect(bars[1].high).toBe(100.9);
+    expect(bars[1].low).toBe(99.2);
+    expect(bars[1].close).toBe(100.5); // NOT rewound to 99.7
+    expect(bars[1].open).toBe(99.6); // vendor open unchanged
+  });
+
+  it("non-final :00 frame on a vendor-fetched 5Min bar never clobbers vendor open; final:true :00 updates it", () => {
+    const bars = fiveBars(); // bars[1]: vendor 5Min bar at T0 with open 99.6
+    const o = opts5();
+    // Hub joined mid-minute at T0+35s and sends non-final :00 frame with open 100.2.
+    applyBarFrame(
+      bars,
+      frame({ time: T0, open: 100.2, high: 100.3, low: 100.1, close: 100.25, volume: 5, final: false }),
+      o,
+    );
+    expect(bars[1].open).toBe(99.6); // vendor open preserved!
+    expect(bars[1].close).toBe(100.25);
+    expect(bars[1].high).toBe(100.3);
+    // Official vendor :00 bar (final: true) DOES adopt its authoritative open.
+    applyBarFrame(
+      bars,
+      frame({ time: T0, open: 99.58, high: 100.35, low: 99.3, close: 100.1, volume: 12, final: true }),
+      o,
+    );
+    expect(bars[1].open).toBe(99.58);
+    expect(bars[1].low).toBe(99.3);
+    expect(bars[1].high).toBe(100.35);
   });
 
   it("a minute frame for an already-closed 5-minute bucket is ignored (history is the vendor's)", () => {
@@ -259,13 +388,16 @@ describe("applyBarFrame — daily family", () => {
     expect(bars[1]).toMatchObject({ open: 1.5, high: 1.9, low: 1.2, close: 1.85 });
   });
 
-  it("a minute frame outside the last day's span is left to the refetch", () => {
+  it("a regular-session minute for a newer day signals stale so the chart refetches; older or off-RTH frames stay ignored", () => {
     const bars = daily();
-    expect(applyBarFrame(bars, frame({ time: D0 + DAY }), optsD())).toEqual({ kind: "ignored" });
+    expect(applyBarFrame(bars, frame({ time: D0 + DAY }), optsD())).toEqual({ kind: "stale" });
     expect(applyBarFrame(bars, frame({ time: D0 - MIN }), optsD())).toEqual({ kind: "ignored" });
     // Off-RTH prints stay out of a daily candle (showExt is false on daily+).
     expect(
       applyBarFrame(bars, frame({ time: D0 + 3_600_000, session: "post" }), optsD()),
+    ).toEqual({ kind: "ignored" });
+    expect(
+      applyBarFrame(bars, frame({ time: D0 + DAY, session: "pre" }), optsD()),
     ).toEqual({ kind: "ignored" });
     expect(bars).toEqual(daily());
   });

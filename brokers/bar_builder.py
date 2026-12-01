@@ -48,6 +48,10 @@ class Bar:
     volume: float
     # True once the VENDOR's bar for this minute replaced ours (b/u frame).
     final: bool = False
+    # Exchange/receipt timestamps (ms) of the earliest/latest prints that set
+    # open/close — internal metadata only (never emitted by bar_payload/_bar_dict).
+    first_ts_ms: int = 0
+    last_ts_ms: int = 0
 
 
 def bucket_ms(ts_ms: int | float, interval_ms: int = MINUTE_MS) -> int:
@@ -154,12 +158,30 @@ class MinuteBarBuilder:
         bucket = bucket_ms(ts_ms)
         cur = self._forming.get(symbol)
         if cur is None:
-            cur = Bar(bucket, price, price, price, price, size)
+            cur = Bar(
+                bucket,
+                price,
+                price,
+                price,
+                price,
+                size,
+                first_ts_ms=ts_ms,
+                last_ts_ms=ts_ms,
+            )
             self._forming[symbol] = cur
             return cur, None
         if bucket > cur.time:
             self._push_done(symbol, cur)
-            nxt = Bar(bucket, price, price, price, price, size)
+            nxt = Bar(
+                bucket,
+                price,
+                price,
+                price,
+                price,
+                size,
+                first_ts_ms=ts_ms,
+                last_ts_ms=ts_ms,
+            )
             self._forming[symbol] = nxt
             return nxt, cur
         if bucket < cur.time:
@@ -171,7 +193,12 @@ class MinuteBarBuilder:
                             return None, None  # vendor already sealed it
                         b.high = max(b.high, price)
                         b.low = min(b.low, price)
-                        b.close = price
+                        if b.first_ts_ms > 0 and ts_ms < b.first_ts_ms:
+                            b.open = price
+                            b.first_ts_ms = ts_ms
+                        if b.last_ts_ms == 0 or ts_ms >= b.last_ts_ms:
+                            b.close = price
+                            b.last_ts_ms = ts_ms
                         b.volume += size
                         return None, b
             return None, None
@@ -181,7 +208,12 @@ class MinuteBarBuilder:
             return None, None
         cur.high = max(cur.high, price)
         cur.low = min(cur.low, price)
-        cur.close = price
+        if cur.first_ts_ms > 0 and ts_ms < cur.first_ts_ms:
+            cur.open = price
+            cur.first_ts_ms = ts_ms
+        if cur.last_ts_ms == 0 or ts_ms >= cur.last_ts_ms:
+            cur.close = price
+            cur.last_ts_ms = ts_ms
         cur.volume += size
         return cur, None
 
@@ -240,23 +272,37 @@ class MinuteBarBuilder:
         done.append(bar)
 
 
+def _aggregate_with_earliest(
+    bars: Iterable[Bar], interval_ms: int
+) -> list[tuple[Bar, int]]:
+    """Roll minute bars up into ``interval_ms`` buckets, returning each rolled
+    bucket paired with its earliest constituent minute timestamp."""
+    out: list[tuple[Bar, int, int]] = []
+    for b in bars:
+        t = bucket_ms(b.time, interval_ms)
+        if out and out[-1][0].time == t:
+            agg, earliest_min_ms, latest_min_ms = out[-1]
+            agg.high = max(agg.high, b.high)
+            agg.low = min(agg.low, b.low)
+            if b.time < earliest_min_ms:
+                agg.open = b.open
+                earliest_min_ms = b.time
+            if b.time >= latest_min_ms:
+                agg.close = b.close
+                latest_min_ms = b.time
+            agg.volume += b.volume
+            agg.final = agg.final and b.final
+            out[-1] = (agg, earliest_min_ms, latest_min_ms)
+        else:
+            out.append((replace(b, time=t), b.time, b.time))
+    return [(agg, earliest_min_ms) for agg, earliest_min_ms, _ in out]
+
+
 def aggregate(bars: Iterable[Bar], interval_ms: int) -> list[Bar]:
     """Roll minute bars up into ``interval_ms`` buckets (UTC-floor alignment —
     matches the vendor: 1Hour on :00, 4Hour on 00/04/08/12/16/20Z, and 5/15Min
     on the obvious boundaries). ``final`` is true only when every minute is."""
-    out: list[Bar] = []
-    for b in bars:
-        t = bucket_ms(b.time, interval_ms)
-        if out and out[-1].time == t:
-            agg = out[-1]
-            agg.high = max(agg.high, b.high)
-            agg.low = min(agg.low, b.low)
-            agg.close = b.close
-            agg.volume += b.volume
-            agg.final = agg.final and b.final
-        else:
-            out.append(replace(b, time=t))
-    return out
+    return [b for b, _ in _aggregate_with_earliest(bars, interval_ms)]
 
 
 def splice_vendor_tail(
@@ -268,7 +314,10 @@ def splice_vendor_tail(
     still-forming bucket, partial as of its snapshot): open stays the vendor's,
     high/low widen, close is ours (we are live, the snapshot is not), volume is
     max of the two — the honest bound when the two windows overlap unknowably.
-    Buckets past the vendor tail are appended as ours. Returns a NEW list."""
+    Buckets past the vendor tail are appended as ours; when a coarse bucket
+    started mid-bucket (missing its ``:00`` opening minute), its provisional
+    open anchors to the prior bar's close until the vendor fills the gap.
+    Returns a NEW list."""
     if not ours:
         return vendor
     if not vendor:
@@ -278,11 +327,11 @@ def splice_vendor_tail(
     if last_ms is None:
         return vendor
     last_bucket = bucket_ms(last_ms, interval_ms)
-    agg = aggregate((b for b in ours if b.time >= last_bucket), interval_ms)
+    agg = _aggregate_with_earliest((b for b in ours if b.time >= last_bucket), interval_ms)
     if not agg:
         return vendor
     out = list(vendor)
-    for b in agg:
+    for b, earliest_min_ms in agg:
         if b.time < last_bucket:
             continue
         if b.time == last_bucket:
@@ -293,6 +342,14 @@ def splice_vendor_tail(
             merged["volume"] = max(float(last.get("volume") or 0.0), b.volume)
             out[-1] = merged
             continue
+        if interval_ms > MINUTE_MS and earliest_min_ms > b.time:
+            prev_close = float(out[-1]["close"])
+            b = replace(
+                b,
+                open=prev_close,
+                high=max(b.high, prev_close),
+                low=min(b.low, prev_close),
+            )
         out.append(_bar_dict(b))
     return out
 

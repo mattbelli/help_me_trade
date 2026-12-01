@@ -146,7 +146,7 @@ def test_splice_noops_when_nothing_newer():
 
 
 def test_bar_payload_shape():
-    p = bar_payload("SPY", Bar(T0, 1, 2, 0.5, 1.5, 3))
+    p = bar_payload("SPY", Bar(T0, 1, 2, 0.5, 1.5, 3, first_ts_ms=T0 + 5, last_ts_ms=T0 + 50))
     assert p == {
         "symbol": "SPY",
         "timeframe": "1Min",
@@ -159,3 +159,73 @@ def test_bar_payload_shape():
         "final": False,
         "session": "regular",
     }
+    assert "first_ts_ms" not in p and "last_ts_ms" not in p
+
+
+def test_out_of_order_prints_preserve_timestamp_ordered_open_and_close():
+    b = MinuteBarBuilder()
+    # Forming bar: prints arrive out of order (30s, then 55s, then 40s, then 5s).
+    b.on_print("SPY", 100.0, 10, T0 + 30_000)
+    b.on_print("SPY", 102.0, 5, T0 + 55_000)
+    # Older mid-minute print (40s, between 30s and 55s) widens high/low + volume,
+    # leaves open at 100.0 and does NOT rewind close from 102.0.
+    forming, done = b.on_print("SPY", 98.5, 2, T0 + 40_000)
+    assert done is None and forming is not None
+    assert forming.open == 100.0
+    assert forming.close == 102.0
+    assert forming.high == 102.0 and forming.low == 98.5 and forming.volume == 17
+    # Earlier print than first_ts_ms (5s < 30s) updates open, keeps close at 102.0.
+    forming, _ = b.on_print("SPY", 99.2, 3, T0 + 5_000)
+    assert forming is not None
+    assert forming.open == 99.2 and forming.close == 102.0 and forming.volume == 20
+
+    # Roll into the next minute; completed T0 has close=102.0, last_ts_ms=T0+55s.
+    nxt, closed = b.on_print("SPY", 102.1, 4, T0 + MIN + 1_000)
+    assert closed is not None and closed.close == 102.0 and nxt.open == 102.1
+
+    # Late out-of-order print for completed T0 with timestamp BEFORE 55s must
+    # widen high/low + volume WITHOUT pulling T0's close backward.
+    forming, updated = b.on_print("SPY", 103.5, 6, T0 + 40_000)
+    assert forming is None and updated is not None and updated.time == T0
+    assert updated.high == 103.5 and updated.volume == 26
+    assert updated.close == 102.0  # NOT rewound to 103.5
+
+    # Late print for completed T0 with timestamp AFTER 55s advances close.
+    forming, updated = b.on_print("SPY", 102.3, 1, T0 + 59_000)
+    assert forming is None and updated is not None
+    assert updated.close == 102.3 and updated.volume == 27
+
+
+def test_splice_mid_bucket_anchors_open_to_prev_close_and_keeps_exact_start_open():
+    vendor = [
+        _vendor("2026-08-17T15:40:00Z", 99.0, 100.0, 98.5, 99.5, 100),
+        _vendor("2026-08-17T15:45:00Z", 99.5, 100.5, 99.2, 100.0, 80),
+    ]
+    t50 = parse_ts_ms("2026-08-17T15:50:00Z")
+    # Case 1: hub subscribed mid-bucket at 15:52 (missing 15:50 & 15:51).
+    ours_mid = [
+        Bar(t50 + 2 * MIN, 102.0, 102.5, 101.8, 102.2, 12),
+        Bar(t50 + 3 * MIN, 102.2, 103.0, 102.1, 102.8, 8),
+    ]
+    out_mid = splice_vendor_tail(vendor, ours_mid, 300_000)
+    assert len(out_mid) == 3
+    appended = out_mid[2]
+    assert appended["time"] == "2026-08-17T15:50:00Z"
+    assert appended["open"] == 100.0  # anchored to 15:45 close
+    assert appended["high"] == 103.0
+    assert appended["low"] == 100.0  # widened down to include prior close
+    assert appended["close"] == 102.8
+    assert appended["volume"] == 20
+    assert "first_ts_ms" not in appended and "last_ts_ms" not in appended
+
+    # Case 2: hub has the true :00 opening minute (15:50) — keep its open verbatim.
+    ours_full = [
+        Bar(t50, 101.5, 102.0, 101.2, 101.9, 15, first_ts_ms=t50 + 3_000, last_ts_ms=t50 + 50_000),
+        Bar(t50 + MIN, 101.9, 102.6, 101.8, 102.4, 10),
+    ]
+    out_full = splice_vendor_tail(vendor, ours_full, 300_000)
+    assert len(out_full) == 3
+    assert out_full[2]["open"] == 101.5  # true :00 open preserved, not overwritten
+    assert out_full[2]["low"] == 101.2
+    assert out_full[2]["high"] == 102.6
+    assert out_full[2]["close"] == 102.4

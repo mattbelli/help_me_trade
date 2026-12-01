@@ -73,11 +73,13 @@ def _clean_cache(monkeypatch):
     bars_routes._BARS_CACHE.clear()
     bars_routes._BARS_INFLIGHT.clear()
     bars_routes._BARS_FULL_AT.clear()
+    bars_routes._BARS_STORED_AT.clear()
     monkeypatch.setattr(bars_routes, "_overnight_delayed_flag", lambda: False)
     yield
     bars_routes._BARS_CACHE.clear()
     bars_routes._BARS_INFLIGHT.clear()
     bars_routes._BARS_FULL_AT.clear()
+    bars_routes._BARS_STORED_AT.clear()
 
 
 def _expire(key: tuple) -> None:
@@ -265,3 +267,108 @@ async def test_total_failure_with_nothing_stored_is_none(monkeypatch) -> None:
     monkeypatch.setattr(bars_routes, "get_market_data_provider", lambda: provider)
     monkeypatch.setattr(bars_routes, "_require_alpaca", lambda: _Provider(fail=True))
     assert await bars_routes._get_bars_cached("SPY", "1Day") is None
+
+
+# --- fresh=1 cache bypass + anti-storm floor ----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_fresh_bypass_ignores_ttl_past_anti_storm_floor(monkeypatch) -> None:
+    provider = _Provider(
+        [_day(21, 100.0), _day(22, 101.0)],
+        tail=[_day(22, 102.5), _day(23, 103.0)],
+    )
+    monkeypatch.setattr(bars_routes, "get_market_data_provider", lambda: provider)
+    key = ("SPY", "5Min", True)
+
+    first = await bars_routes._get_bars_cached("SPY", "5Min", True, limit=10)
+    assert len(provider.latest_calls) == 1 and len(provider.range_calls) == 0
+
+    # Default fresh=False stays a cache hit within the 180s TTL.
+    assert await bars_routes._get_bars_cached("SPY", "5Min", True, limit=10) is first
+    assert len(provider.range_calls) == 0
+
+    # Immediate fresh=True within the 5s anti-storm floor still serves cached.
+    assert (
+        await bars_routes._get_bars_cached("SPY", "5Min", True, limit=10, fresh=True)
+        is first
+    )
+    assert len(provider.range_calls) == 0
+
+    # Age past _BARS_FRESH_MIN_AGE_S (while still well inside 180s TTL):
+    bars_routes._BARS_STORED_AT[key] = _time.monotonic() - (
+        bars_routes._BARS_FRESH_MIN_AGE_S + 1.0
+    )
+    # Default fresh=False STILL returns the cached entry (TTL preserved).
+    assert await bars_routes._get_bars_cached("SPY", "5Min", True, limit=10) is first
+    assert len(provider.range_calls) == 0
+
+    # fresh=True bypasses the 180s TTL and refreshes the tail.
+    refreshed = await bars_routes._get_bars_cached(
+        "SPY", "5Min", True, limit=10, fresh=True
+    )
+    assert refreshed is not first
+    assert len(provider.range_calls) == 1
+    assert refreshed["bars"][-1]["close"] == 103.0
+
+
+@pytest.mark.asyncio
+async def test_api_bars_endpoint_threads_fresh_query_param(monkeypatch) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    provider = _Provider(
+        [_day(21, 100.0)],
+        tail=[_day(21, 105.0)],
+    )
+    monkeypatch.setattr(bars_routes, "get_market_data_provider", lambda: provider)
+    monkeypatch.setattr(bars_routes, "_splice_live_tail", lambda _s, _tf, _e, r: r)
+
+    app = FastAPI()
+    app.include_router(bars_routes.router)
+    client = TestClient(app)
+
+    r1 = client.get("/api/bars?symbol=SPY&timeframe=5Min&limit=10")
+    assert r1.status_code == 200 and r1.json()["bars"][-1]["close"] == 100.0
+
+    key = ("SPY", "5Min", True)
+    bars_routes._BARS_STORED_AT[key] = _time.monotonic() - (
+        bars_routes._BARS_FRESH_MIN_AGE_S + 1.0
+    )
+
+    r2 = client.get("/api/bars?symbol=SPY&timeframe=5Min&limit=10&fresh=0")
+    assert r2.status_code == 200 and r2.json()["bars"][-1]["close"] == 100.0
+    assert len(provider.range_calls) == 0
+
+    r3 = client.get("/api/bars?symbol=SPY&timeframe=5Min&limit=10&fresh=1")
+    assert r3.status_code == 200 and r3.json()["bars"][-1]["close"] == 105.0
+    assert len(provider.range_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_fresh_requests_deduplicate_via_inflight(monkeypatch) -> None:
+    provider = _Provider(
+        [_day(21, 100.0)],
+        tail=[_day(21, 106.0)],
+        delay=0.05,
+    )
+    monkeypatch.setattr(bars_routes, "get_market_data_provider", lambda: provider)
+    await bars_routes._get_bars_cached("SPY", "5Min", True, limit=10)
+    key = ("SPY", "5Min", True)
+    bars_routes._BARS_STORED_AT[key] = _time.monotonic() - (
+        bars_routes._BARS_FRESH_MIN_AGE_S + 1.0
+    )
+    # Slow down range call so both concurrent fresh=True requests overlap in-flight.
+    orig_range = provider.aget_stock_bars_range
+
+    async def slow_range(*args, **kwargs):
+        await asyncio.sleep(0.05)
+        return await orig_range(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "aget_stock_bars_range", slow_range)
+    a, b = await asyncio.gather(
+        bars_routes._get_bars_cached("SPY", "5Min", True, limit=10, fresh=True),
+        bars_routes._get_bars_cached("SPY", "5Min", True, limit=10, fresh=True),
+    )
+    assert len(provider.range_calls) == 1
+    assert a is b and a["bars"][-1]["close"] == 106.0

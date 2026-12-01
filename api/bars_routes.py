@@ -69,6 +69,10 @@ _BARS_CACHE_TTL = {
 # window fresh at least this often; also bounds how large a tail-grown store gets.
 _BARS_FULL_REBASELINE = 3600.0
 _BARS_FULL_AT: dict[tuple, float] = {}
+_BARS_STORED_AT: dict[tuple, float] = {}
+# Anti-storm floor for `?fresh=1` bypass requests: clients can bypass the long
+# TTL (60s-600s) on resume/gap, but rapid bursts still share one refresh per 5s.
+_BARS_FRESH_MIN_AGE_S = 5.0
 _BARS_MAX_ENTRIES = 256
 # Timeframes Schwab builds by aggregating 1Day/30Min in-process — bucket stamps
 # depend on the fetch window, so futures re-fetch the whole window instead of
@@ -130,6 +134,7 @@ async def api_bars(
     limit: int = DEFAULT_LIMIT,
     before: str | None = None,
     extended: bool | None = None,
+    fresh: bool = False,
 ):
     if limit < 1 or limit > MAX_LIMIT:
         return JSONResponse({"error": f"limit must be 1–{MAX_LIMIT}"}, status_code=400)
@@ -147,7 +152,11 @@ async def api_bars(
             return JSONResponse({"error": "failed to load bars"}, status_code=502)
         return page
 
-    response = await _get_bars_cached(sym, timeframe, ext, limit)
+    response = (
+        await _get_bars_cached(sym, timeframe, ext, limit, fresh=True)
+        if fresh
+        else await _get_bars_cached(sym, timeframe, ext, limit)
+    )
     if response is None:
         return JSONResponse({"error": "failed to load bars"}, status_code=502)
     return _splice_live_tail(sym, timeframe, ext, _window(response, limit))
@@ -190,7 +199,12 @@ def _splice_live_tail(sym: str, timeframe: str, ext: bool, response: dict) -> di
 
 
 async def _get_bars_cached(
-    sym: str, timeframe: str, extended: bool | None = None, limit: int = DEFAULT_LIMIT
+    sym: str,
+    timeframe: str,
+    extended: bool | None = None,
+    limit: int = DEFAULT_LIMIT,
+    *,
+    fresh: bool = False,
 ) -> dict | None:
     """The stored newest window for (sym, timeframe, ext), tail-fresh. Returns
     the response dict (``bars`` may hold more OR fewer than ``limit`` — callers
@@ -202,8 +216,13 @@ async def _get_bars_cached(
     ext = extended if extended is not None else _bars_extended_default(timeframe)
     key = (sym, timeframe, ext)
     cached = _BARS_CACHE.get(key)
-    if cached is not None and cached[0] > time.monotonic():
-        return cached[1]
+    now = time.monotonic()
+    if cached is not None and cached[0] > now:
+        if not fresh:
+            return cached[1]
+        stored_at = _BARS_STORED_AT.get(key)
+        if stored_at is not None and (now - stored_at) < _BARS_FRESH_MIN_AGE_S:
+            return cached[1]
     task = _BARS_INFLIGHT.get(key)
     if task is None:
         task = asyncio.create_task(_refresh_store(sym, timeframe, ext, limit, key))
@@ -283,12 +302,14 @@ def _build_bars_response(
 def _store_bars(key: tuple, timeframe: str, response: dict, *, full: bool) -> None:
     now = time.monotonic()
     _BARS_CACHE[key] = (now + _BARS_CACHE_TTL.get(timeframe, 120.0), response)
+    _BARS_STORED_AT[key] = now
     if full:
         _BARS_FULL_AT[key] = now
     if len(_BARS_CACHE) > _BARS_MAX_ENTRIES:
         for k in [k for k, (exp, _) in list(_BARS_CACHE.items()) if exp <= now]:
             _BARS_CACHE.pop(k, None)
             _BARS_FULL_AT.pop(k, None)
+            _BARS_STORED_AT.pop(k, None)
 
 
 def _stale_bars_or_none(key: tuple) -> dict | None:
