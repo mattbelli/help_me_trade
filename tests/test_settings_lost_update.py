@@ -143,6 +143,93 @@ def test_breaker_readers_fail_closed_on_corrupt_file(settings_file: Path) -> Non
     assert settings_mod.is_entries_halted() is True
 
 
+def test_corrupt_file_stays_fail_closed_even_after_load_settings(
+    settings_file: Path,
+) -> None:
+    """Round 1 security fix: load_settings() must NOT cache fallback defaults
+    when settings.json fails to parse — otherwise is_kill_switch_active() and
+    is_entries_halted() hit the warm cache and fail OPEN."""
+    settings_file.write_text('{"trading": {"kill_switch_active": true, broken')
+    settings_mod.clear_settings_cache()
+
+    # Degraded read still succeeds for UI callers, but must NOT populate cache.
+    degraded = settings_mod.load_settings()
+    assert isinstance(degraded, dict)
+    assert settings_mod._settings_cache is None
+
+    # Both breakers MUST still fail CLOSED.
+    assert settings_mod.is_kill_switch_active() is True
+    assert settings_mod.is_entries_halted() is True
+
+    # And writers MUST still refuse to overwrite the corrupt file with defaults.
+    with pytest.raises(RuntimeError, match="refusing to overwrite"):
+        settings_mod.save_chart_layout([])
+
+    # Once a valid file is restored, breakers recover cleanly.
+    settings_file.write_text(
+        json.dumps({"trading": {"kill_switch_active": False, "entries_halted": False}})
+    )
+    assert settings_mod.is_kill_switch_active() is False
+    assert settings_mod.is_entries_halted() is False
+    loaded = settings_mod.load_settings()
+    assert loaded["trading"]["kill_switch_active"] is False
+    assert settings_mod._settings_cache is not None
+
+
+@pytest.mark.parametrize(
+    "field,bad_value",
+    [
+        ("max_order_value_usd", float("nan")),
+        ("max_order_value_usd", float("inf")),
+        ("max_order_value_usd", float("-inf")),
+        ("max_order_value_usd", -1.0),
+        ("max_order_value_usd", True),
+        ("max_daily_loss_usd", float("nan")),
+        ("max_daily_loss_usd", float("inf")),
+        ("max_daily_loss_usd", -100.0),
+        ("max_daily_notional_usd", float("nan")),
+        ("max_daily_notional_usd", -50.0),
+        ("max_rebalance_run_notional_usd", float("inf")),
+        ("max_rebalance_run_notional_usd", -1.0),
+        ("max_position_pct", float("nan")),
+        ("max_position_pct", float("inf")),
+        ("max_position_pct", 0.0),
+        ("max_position_pct", -5.0),
+        ("max_position_pct", 100.5),
+        ("max_open_orders", -1),
+        ("max_open_orders", True),
+        ("max_open_orders", 2.5),
+        ("max_daily_orders", -1),
+        ("max_daily_orders", False),
+        ("max_daily_orders", 1.5),
+    ],
+)
+def test_risk_limit_patch_rejects_non_finite_and_invalid_bounds(
+    settings_file: Path, field: str, bad_value: object
+) -> None:
+    with pytest.raises(ValueError):
+        settings_mod.apply_settings_patch({"trading": {field: bad_value}})
+
+
+def test_risk_limit_patch_accepts_valid_boundary_values(settings_file: Path) -> None:
+    updated = settings_mod.apply_settings_patch(
+        {
+            "trading": {
+                "max_order_value_usd": 0,
+                "max_daily_loss_usd": 0.0,
+                "max_daily_notional_usd": 100000.0,
+                "max_rebalance_run_notional_usd": 50000.0,
+                "max_position_pct": 100.0,
+                "max_open_orders": 0,
+                "max_daily_orders": 0,
+            }
+        }
+    )
+    assert updated["trading"]["max_position_pct"] == 100.0
+    assert updated["trading"]["max_open_orders"] == 0
+    assert updated["trading"]["max_daily_orders"] == 0
+
+
 def test_out_of_band_watchlist_survives_symbol_add(settings_file: Path) -> None:
     """Review F2 (HIGH): the watchlists SUBTREE itself must not be a stale-cache
     wholesale replace — a list another process added has to survive."""

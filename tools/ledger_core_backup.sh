@@ -20,19 +20,54 @@
 # serv before a byte leaves the box, so Google stores opaque blobs.
 set -uo pipefail
 
-SRC_DIR="/home/mbelli/backups"
-DATA="/home/mbelli/dev/help_me_trade/data"
+ROOT="/home/mbelli/dev/help_me_trade"
+SRC_DIR="${HMT_BACKUP_DIR:-/home/mbelli/backups}"
+DATA="${HMT_DATA_DIR:-$ROOT/data}"
+ENV_FILE="${HMT_ENV_FILE:-$ROOT/.env}"
 STAGE="$SRC_DIR/offsite"
 REMOTE="${HMT_OFFSITE_REMOTE:-gdrive-crypt:ledger-core}"
 RCLONE="$HOME/.local/bin/rclone"
-NTFY_TOPIC="${NTFY_TOPIC:-hmt-deadman-0033ce1c5edb753f9932}"
+NTFY_URL="${NTFY_URL:-https://ntfy.sh}"
 KEEP_DAYS=30
 STAMP="$(date -u +%Y-%m-%d)"
 
+_read_env_var() {
+  local file="$1" key="$2" line val
+  [ -r "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ""|\#*) continue ;;
+      "export ${key}="*) val="${line#export ${key}=}" ;;
+      "${key}="*) val="${line#${key}=}" ;;
+      *) continue ;;
+    esac
+    case "$val" in
+      \"*\") val="${val#\"}"; val="${val%\"}" ;;
+      \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+    printf '%s' "$val"
+    return 0
+  done < "$file"
+}
+
+if [ -z "${NTFY_TOPIC:-}" ]; then
+  NTFY_TOPIC="$(_read_env_var "$ENV_FILE" "NTFY_TOPIC")"
+fi
+
+notify_ntfy() {
+  local title="$1" body="$2"
+  if [ -z "${NTFY_TOPIC:-}" ]; then
+    echo "$(date -Is) WARN: NTFY_TOPIC unset — skipping ntfy push (${title})" >&2
+    return 0
+  fi
+  curl -fsS -m 15 -H "Title: ${title}" -H "Priority: high" \
+    -d "${body}" "${NTFY_URL%/}/${NTFY_TOPIC}" >/dev/null 2>&1 || true
+}
+
 fail() {
   echo "$(date -Is) [OFFSITE FAILED] $1" >&2
-  curl -fsS -m 15 -H "Title: off-site ledger backup FAILED" -H "Priority: high" \
-    -d "$1" "https://ntfy.sh/$NTFY_TOPIC" >/dev/null 2>&1 || true
+  notify_ntfy "off-site ledger backup FAILED" "$1"
   rm -rf "$STAGE"
   exit 1
 }
@@ -42,7 +77,8 @@ fail() {
 # missed. The cost of the inverse mistake — a new bulk table quietly bloating the
 # push — is a big file, which is loud. Silent data loss is not.
 EXCLUDE="equity_tape_events fusion_score_history options_flow_events options_flow_daily
-snapshot_analytics flow_rarity_cells flow_rarity_names flow_rarity_meta momentum_daily_bars
+snapshot_analytics account_snapshots position_snapshots order_snapshots
+flow_rarity_cells flow_rarity_names flow_rarity_meta momentum_daily_bars
 daily_bars news_items news_symbols social_mentions social_posts social_post_symbols
 earnings_calendar earnings_coverage index_pressure_minutes index_pressure_days
 fusion_spot_cache fusion_atr_cache fusion_day_volume fusion_z_baseline fusion_session_levels
@@ -70,14 +106,21 @@ for t in $tables; do
 done
 [ -n "$keep" ] || fail "exclude list swallowed every table — refusing to ship an empty core"
 
-{
+dump_core() {
+  local t
+  set -o pipefail
   echo "PRAGMA foreign_keys=OFF;"
   echo "BEGIN TRANSACTION;"
   for t in $keep; do
-    sqlite3 "$SNAP" ".dump $t" | grep -v -E '^(PRAGMA foreign_keys|BEGIN TRANSACTION|COMMIT);$'
+    if ! sqlite3 -cmd ".timeout 30000" "$SNAP" ".dump $t" \
+      | awk '!/^(PRAGMA foreign_keys|BEGIN TRANSACTION|COMMIT);$/'; then
+      echo "$(date -Is) [OFFSITE FAILED] sqlite3 .dump failed for table: $t" >&2
+      return 1
+    fi
   done
   echo "COMMIT;"
-} | gzip -6 > "$STAGE/trading-core.sql.gz" || fail "core dump failed"
+}
+dump_core | gzip -6 > "$STAGE/trading-core.sql.gz" || fail "core dump failed"
 [ -s "$STAGE/trading-core.sql.gz" ] || fail "core dump is empty"
 
 # --- 3. Prove it restores. A backup that doesn't restore is hope, not a backup. ----
@@ -120,9 +163,8 @@ usb_stamp="/mnt/backup/hmt-backups/last_success"
 if [ -f "$usb_stamp" ]; then
   age_h=$(( ( $(date -u +%s) - $(date -u -r "$usb_stamp" +%s) ) / 3600 ))
   if [ "$age_h" -gt 36 ]; then
-    curl -fsS -m 15 -H "Title: USB backup is ${age_h}h stale" -H "Priority: high" \
-      -d "/mnt/backup last_success has not moved in ${age_h}h" \
-      "https://ntfy.sh/$NTFY_TOPIC" >/dev/null 2>&1 || true
+    notify_ntfy "USB backup is ${age_h}h stale" \
+      "/mnt/backup last_success has not moved in ${age_h}h"
   fi
 fi
 

@@ -591,3 +591,72 @@ def test_chart_walls_keep_near_spot_strikes_ranked_by_gross() -> None:
     assert [w["strike"] for w in out["walls"]] == [7600, 7800]
     assert out["walls"][0]["net_b"] < 0 < out["walls"][1]["net_b"]
     assert out["convention"]
+
+
+def test_build_board_refuses_stale_oi_without_touching_broker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop phantom GEX: OI older than MAX_OI_STALE_TRADING_DAYS NYSE sessions
+    must return None, skip broker calls, and expose a structured reason."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import db.oi_walls as oi_walls_mod
+    from signals.gamma_exposure import (
+        MAX_OI_STALE_TRADING_DAYS,
+        build_board,
+        last_unavailable_reason,
+    )
+
+    assert MAX_OI_STALE_TRADING_DAYS == 5
+    oi_map = {("SPXW", "2026-09-18", "C", 7800.0): 1_000}
+
+    # 38 calendar days stale -> refused before broker is ever touched.
+    monkeypatch.setattr(oi_walls_mod, "oi_board", lambda **_kw: ("2026-07-04", oi_map))
+    broker = _StubBroker(("2026-09-18",))
+    now = datetime(2026, 8, 11, 16, 15, tzinfo=ZoneInfo("America/New_York"))
+    assert build_board(broker=broker, now_et=now) is None
+    assert broker.calls == []
+    reason = last_unavailable_reason("SPX")
+    assert reason is not None
+    assert reason["reason"] == "oi_stale"
+    assert reason["oi_as_of"] == "2026-07-04"
+    assert reason["oi_age_trading_days"] > MAX_OI_STALE_TRADING_DAYS
+
+    # Exactly 6 trading days stale (Mon Aug 3 -> Tue Aug 11: Aug 4,5,6,7,10,11 = 6) -> refused.
+    monkeypatch.setattr(oi_walls_mod, "oi_board", lambda **_kw: ("2026-08-03", oi_map))
+    assert build_board(broker=broker, now_et=now) is None
+    assert broker.calls == []
+    assert last_unavailable_reason("SPX")["oi_age_trading_days"] == 6
+
+    # Exactly 5 trading days old (Tue Aug 4 -> Tue Aug 11: Aug 5,6,7,10,11 = 5) -> allowed!
+    monkeypatch.setattr(oi_walls_mod, "oi_board", lambda **_kw: ("2026-08-04", oi_map))
+    board = build_board(broker=broker, now_et=now)
+    assert board is not None
+    assert set(broker.calls) == {"SPX", "SPXW"}
+    assert last_unavailable_reason("SPX") is None
+
+
+def test_perception_reader_surfaces_stale_oi_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ai.perception.resources import _read_gex
+    from signals import gamma_exposure as gex_mod
+
+    monkeypatch.setattr(gex_mod, "cached_board", lambda **_kw: None)
+    monkeypatch.setattr(
+        gex_mod,
+        "last_unavailable_reason",
+        lambda _idx="SPX": {
+            "reason": "oi_stale",
+            "index": "SPX",
+            "oi_as_of": "2026-07-04",
+            "as_of_date": "2026-08-11",
+            "oi_age_trading_days": 26,
+            "max_oi_stale_trading_days": 5,
+        },
+    )
+    rows = _read_gex({"view": "summary"}, db_path=Path("unused.db"))
+    assert rows[0]["unavailable"] is True
+    assert rows[0]["reason"] == "oi_stale"
+    assert rows[0]["oi_as_of"] == "2026-07-04"

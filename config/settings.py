@@ -6,6 +6,7 @@ import copy
 import fcntl
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -16,6 +17,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -297,9 +299,10 @@ def _env_defaults() -> dict[str, Any]:
 
 
 def clear_settings_cache() -> None:
-    global _settings_cache
+    global _settings_cache, _file_parse_failed
     with _settings_lock:
         _settings_cache = None
+        _file_parse_failed = False
 
 
 def _build_settings() -> dict[str, Any]:
@@ -361,7 +364,10 @@ def load_settings() -> dict[str, Any]:
     global _settings_cache
     with _settings_lock:
         if _settings_cache is None:
-            _settings_cache = _build_settings()
+            built = _build_settings()
+            if not _file_parse_failed:
+                _settings_cache = built
+            return copy.deepcopy(built)
         return copy.deepcopy(_settings_cache)
 
 
@@ -372,14 +378,15 @@ def reload_settings() -> None:
     the API saves watchlist edits to the file, but this cache never sees them
     cross-process. Cheap — the next load_settings() rebuilds once.
     """
-    global _settings_cache
+    global _settings_cache, _file_parse_failed
     with _settings_lock:
         _settings_cache = None
+        _file_parse_failed = False
 
 
 def _write_settings_file(settings: dict[str, Any]) -> None:
     """Atomic write + in-process cache refresh. Callers hold _file_lock()."""
-    global _settings_cache
+    global _settings_cache, _file_parse_failed
     SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
     content = json.dumps(settings, indent=2, sort_keys=True) + "\n"
     with _settings_lock:
@@ -409,6 +416,7 @@ def _write_settings_file(settings: dict[str, Any]) -> None:
                 pass
             raise
         _settings_cache = copy.deepcopy(settings)
+        _file_parse_failed = False
 
 
 def _mutate_settings(mutate: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
@@ -517,6 +525,41 @@ def _merge_section(
             _merge_section(target[key], value, secret_keys=secret_keys)
         else:
             target[key] = value
+
+
+def _parse_finite_float(
+    name: str,
+    value: Any,
+    *,
+    allow_zero: bool = True,
+    allow_negative: bool = False,
+    max_val: float | None = None,
+) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be finite")
+    if not allow_negative:
+        if allow_zero:
+            if parsed < 0:
+                raise ValueError(f"{name} must be >= 0")
+        elif parsed <= 0:
+            raise ValueError(f"{name} must be > 0")
+    if max_val is not None and parsed > max_val:
+        raise ValueError(f"{name} must be <= {max_val}")
+    return parsed
+
+
+def _parse_non_negative_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer >= 0")
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0")
+    return value
 
 
 def _apply_patch(
@@ -658,19 +701,29 @@ def _apply_patch(
             ):
                 current["trading"]["execution_mode"] = str(value).strip()
             elif key == "max_order_value_usd":
-                current["trading"]["max_order_value_usd"] = float(value)
+                current["trading"]["max_order_value_usd"] = _parse_finite_float(
+                    key, value, allow_zero=True
+                )
             elif key == "max_daily_loss_usd":
-                current["trading"]["max_daily_loss_usd"] = float(value)
+                current["trading"]["max_daily_loss_usd"] = _parse_finite_float(
+                    key, value, allow_zero=True
+                )
             elif key == "max_daily_notional_usd":
-                current["trading"]["max_daily_notional_usd"] = float(value)
+                current["trading"]["max_daily_notional_usd"] = _parse_finite_float(
+                    key, value, allow_zero=True
+                )
             elif key == "max_rebalance_run_notional_usd":
-                current["trading"]["max_rebalance_run_notional_usd"] = float(value)
+                current["trading"]["max_rebalance_run_notional_usd"] = _parse_finite_float(
+                    key, value, allow_zero=True
+                )
             elif key == "max_position_pct":
-                current["trading"]["max_position_pct"] = float(value)
+                current["trading"]["max_position_pct"] = _parse_finite_float(
+                    key, value, allow_zero=False, max_val=100.0
+                )
             elif key == "max_open_orders":
-                current["trading"]["max_open_orders"] = int(value)
+                current["trading"]["max_open_orders"] = _parse_non_negative_int(key, value)
             elif key == "max_daily_orders":
-                current["trading"]["max_daily_orders"] = max(0, int(value))
+                current["trading"]["max_daily_orders"] = _parse_non_negative_int(key, value)
             elif key == "allow_short_selling":
                 current["trading"]["allow_short_selling"] = bool(value)
             elif key == "agent_proposals_enabled":
@@ -678,7 +731,12 @@ def _apply_patch(
             elif key == "dip_strategy_enabled":
                 current["trading"]["dip_strategy_enabled"] = bool(value)
             elif key == "dip_strategy_notional_usd":
-                current["trading"]["dip_strategy_notional_usd"] = max(0.0, float(value))
+                parsed_notional = _parse_finite_float(
+                    key, value, allow_zero=True, allow_negative=True
+                )
+                current["trading"]["dip_strategy_notional_usd"] = max(
+                    0.0, parsed_notional
+                )
             elif key == "max_pending_agent_proposals":
                 current["trading"]["max_pending_agent_proposals"] = max(
                     0, min(50, int(value))
@@ -1338,18 +1396,44 @@ def short_selling_allowed() -> bool:
     ) in ("dry_run", "paper")
 
 
+def is_alpaca_paper_url(url: str | None) -> bool:
+    """True only for the exact Alpaca paper HTTPS endpoint (never substring-matched)."""
+    if not isinstance(url, str):
+        return False
+    raw = url.strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\\")):
+        return False
+    try:
+        parsed = urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if port not in (None, 443):
+        return False
+    if (parsed.hostname or "").lower() != "paper-api.alpaca.markets":
+        return False
+    return parsed.netloc.lower() in (
+        "paper-api.alpaca.markets",
+        "paper-api.alpaca.markets:443",
+    )
+
+
 def is_paper_trading() -> bool:
-    return "paper-api" in alpaca_config()["api_base_url"]
+    return is_alpaca_paper_url(alpaca_config()["api_base_url"])
 
 
 def is_kill_switch_active() -> bool:
     with _settings_lock:
-        if _settings_cache is not None:
+        if _settings_cache is not None and not _file_parse_failed:
             settings = _settings_cache
         else:
             settings = _build_settings()
             if _file_parse_failed:
-                # File present but unreadable and no warm cache: the real flag
+                # File present but unreadable and no valid cache: the real flag
                 # state is unknowable — fail CLOSED, never "defaults say False".
                 return True
         cfg = settings.get("trading", {})
@@ -1372,7 +1456,7 @@ def is_entries_halted() -> bool:
     """
     try:
         with _settings_lock:
-            if _settings_cache is not None:
+            if _settings_cache is not None and not _file_parse_failed:
                 settings = _settings_cache
             else:
                 settings = _build_settings()

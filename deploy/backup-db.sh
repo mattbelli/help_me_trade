@@ -5,24 +5,33 @@
 # exit + [BACKUP FAILED] in the log) so a watchdog can page on it.
 set -euo pipefail
 
-DB=/home/mbelli/dev/help_me_trade/data/trading.db
-DATA=/home/mbelli/dev/help_me_trade/data
-DEST=/home/mbelli/backups
+DB="${TRADING_DB_PATH:-/home/mbelli/dev/help_me_trade/data/trading.db}"
+DATA="${HMT_DATA_DIR:-/home/mbelli/dev/help_me_trade/data}"
+DEST="${HMT_BACKUP_DEST:-/home/mbelli/backups}"
 STAMP=$(date +%F)
+PART="$DEST/trading-$STAMP.db.part"
+FINAL="$DEST/trading-$STAMP.db"
+
+trap 'rm -f "$PART"' EXIT
 
 fail() {
+  rm -f "$PART"
   echo "$(date -Is) [BACKUP FAILED] $*" >&2
   exit 1
 }
 
 mkdir -p "$DEST"
-/usr/bin/sqlite3 "$DB" ".backup '$DEST/trading-$STAMP.db'" \
+rm -f "$PART"
+/usr/bin/sqlite3 -cmd ".timeout 30000" "$DB" ".backup '$PART'" \
   || fail "sqlite3 .backup errored"
 
-# A backup that doesn't restore is hope, not a backup — verify the copy.
-CHECK=$(/usr/bin/sqlite3 "$DEST/trading-$STAMP.db" "PRAGMA integrity_check;" 2>&1) \
-  || fail "integrity_check errored on trading-$STAMP.db: $CHECK"
-[[ "$CHECK" == "ok" ]] || fail "integrity_check NOT ok on trading-$STAMP.db: $CHECK"
+# A backup that doesn't restore is hope, not a backup — verify the staged copy
+# BEFORE publishing it atomically to the final path.
+CHECK=$(/usr/bin/sqlite3 -cmd ".timeout 30000" "$PART" "PRAGMA integrity_check;" 2>&1) \
+  || fail "integrity_check errored on $(basename "$PART"): $CHECK"
+[[ "$CHECK" == "ok" ]] || fail "integrity_check NOT ok on $(basename "$PART"): $CHECK"
+
+mv -f "$PART" "$FINAL" || fail "atomic rename to $FINAL failed"
 
 # Config a restore needs beside the ledger: app settings (strategy arming!),
 # Schwab account labels, and the original broker export JSONs.

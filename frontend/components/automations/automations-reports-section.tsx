@@ -57,7 +57,11 @@ export function AutomationsReportsSection() {
       try {
         // Section-scoped patch: spreading fullSettings would include
         // trading.kill_switch_active and trip the admin-only settings guard.
-        const saved = await saveSettings(patch);
+        const adminToken =
+          typeof window !== "undefined"
+            ? (sessionStorage.getItem("hmt-admin-token") ?? "")
+            : "";
+        const saved = await saveSettings(patch, adminToken || undefined);
         setFullSettings(saved);
         setReports({ ...DEFAULT_REPORTS, ...saved.reports });
         setAlerts({ ...DEFAULT_ALERTS, ...saved.alerts });

@@ -35,6 +35,8 @@ from ai.research.jobs import DEFAULT_JOB_EVENTS_RETURN, enqueue_research, get_jo
 from ai.research.report import research_html_for_artifact
 from ai.research.stream import astream_deep_research
 from ai.rules.engine import evaluate_on_event
+from api import auth as _auth
+from api.auth import _token_matches, extract_token_from_request
 from config.ai_providers import AI_PROVIDERS, DEFAULT_AI_SETTINGS
 from config.research_engine import resolve_effort
 from db.ai_tables import (
@@ -478,7 +480,7 @@ async def api_chat_stream(body: dict = Body(...)):
 
 
 @router.post("/chat")
-async def api_chat(body: dict = Body(...)):
+async def api_chat(request: Request, body: dict = Body(...)):
     """The one Python chat brain, encoded as an AI-SDK UIMessageStream.
 
     This is what the Next.js `/api/chat` route proxies to under `CHAT_BRAIN=python`
@@ -490,6 +492,12 @@ async def api_chat(body: dict = Body(...)):
     messages = body.get("messages")
     if not isinstance(messages, list):
         return JSONResponse({"error": "messages must be a list"}, status_code=400)
+
+    admin_header = request.headers.get("x-admin-token", "").strip()
+    is_admin = _auth.admin_enabled() and (
+        _token_matches(admin_header, _auth.ADMIN_TOKEN)
+        or _token_matches(extract_token_from_request(request), _auth.ADMIN_TOKEN)
+    )
 
     # Match the retired TS route's resolution: the AssistantChatTransport carries
     # the session id as `id` (saved-mode remoteId); keep that fallback so thread
@@ -544,6 +552,7 @@ async def api_chat(body: dict = Body(...)):
                 model=chat_model,
                 enabled_tools=enabled_tools,
                 inject_memories=inject_memories,
+                is_admin=is_admin,
                 result=run,
             ):
                 yield chunk
@@ -1016,7 +1025,15 @@ def api_get_research_html(artifact_id: int):
         return JSONResponse({"error": "HTML report not available"}, status_code=404)
     from fastapi.responses import HTMLResponse
 
-    return HTMLResponse(content=html)
+    return HTMLResponse(
+        content=html,
+        headers={
+            "Content-Security-Policy": (
+                "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src https: data:;"
+            ),
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/research/{artifact_id}")

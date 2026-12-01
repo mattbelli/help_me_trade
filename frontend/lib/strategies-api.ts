@@ -72,11 +72,20 @@ export async function updateStrategy(
   id: string,
   patch: StrategyPatch,
 ): Promise<Strategy> {
-  const res = await apiFetch(`${API_BASE}/api/strategies/${id}`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(patch),
-  });
+  const adminToken =
+    typeof window !== "undefined"
+      ? (sessionStorage.getItem("hmt-admin-token") ?? "")
+      : "";
+  const res = await apiFetch(
+    `${API_BASE}/api/strategies/${id}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    },
+    20_000,
+    adminToken,
+  );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(

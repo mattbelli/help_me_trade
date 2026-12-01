@@ -30,7 +30,9 @@ import threading
 import time
 import traceback
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
+
+from api.auth import verify_admin_token
 
 logger = logging.getLogger("api.loop_probe")
 router = APIRouter(tags=["debug"])
@@ -155,7 +157,8 @@ def _thread_cpu_seconds() -> dict[int, float]:
 
 
 @router.get("/api/debug/threads")
-def api_debug_threads() -> dict:
+def api_debug_threads(request: Request) -> dict:
+    verify_admin_token(request)
     cpu = _thread_cpu_seconds()
     by_ident = {t.ident: t for t in threading.enumerate()}
     threads = []

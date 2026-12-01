@@ -69,6 +69,16 @@ if [[ "$CHECK_ONLY" -eq 0 ]]; then
     echo "deadman: ET weekend ($ET_DATE) — no canary expected, exiting"
     exit 0
   fi
+  PY="${HMT_PYTHON:-$ROOT/.venv/bin/python}"
+  if [[ -x "$PY" ]]; then
+    TD_STATUS="$("$PY" -c "from datetime import date; import sys; sys.path.insert(0, sys.argv[1]); from trading.market_calendar import is_trading_day; print('open' if is_trading_day(date.fromisoformat(sys.argv[2])) else 'closed')" "$ROOT" "$ET_DATE" 2>/dev/null || echo "error")"
+    if [[ "$TD_STATUS" == "closed" ]]; then
+      echo "deadman: NYSE holiday ($ET_DATE) — no canary expected, exiting"
+      exit 0
+    elif [[ "$TD_STATUS" != "open" ]]; then
+      echo "deadman: warning — trading-day check failed ($TD_STATUS); proceeding with dead-man check" >&2
+    fi
+  fi
   if [[ "$ET_HOUR" != "16" ]]; then
     echo "deadman: ET hour is $ET_HOUR, not 16 — this is the off-DST cron invocation, exiting"
     exit 0
@@ -79,7 +89,7 @@ CANARY_ID="canary:${ET_DATE}"
 
 RECEIPT=""
 if [[ -r "$DB_PATH" ]]; then
-  RECEIPT="$(sqlite3 -readonly "$DB_PATH" \
+  RECEIPT="$(sqlite3 -readonly -cmd ".timeout 30000" "$DB_PATH" \
     "SELECT 1 FROM push_deliveries WHERE proposal_id='${CANARY_ID}' AND status='sent' LIMIT 1;" \
     2>/dev/null || true)"
 else

@@ -60,3 +60,27 @@ async def test_healthy_loop_stays_silent(caplog: pytest.LogCaptureFixture) -> No
         probe.stop()
         for task in tasks:
             task.cancel()
+
+
+def test_debug_threads_requires_admin_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+
+    monkeypatch.setattr("api.auth.API_TOKEN", "shared-tok")
+    monkeypatch.setattr("api.auth.ADMIN_TOKEN", "admin-tok")
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        denied = client.get("/api/debug/threads", headers={"X-API-Token": "shared-tok"})
+        assert denied.status_code == 403
+        assert "admin token required" in denied.json()["detail"]
+
+        ok = client.get("/api/debug/threads", headers={"X-API-Token": "admin-tok"})
+        assert ok.status_code == 200
+        body = ok.json()
+        assert "threads" in body and isinstance(body["threads"], list)
+
+        monkeypatch.setattr("api.auth.ADMIN_TOKEN", "")
+        unset = client.get("/api/debug/threads", headers={"X-API-Token": "shared-tok"})
+        assert unset.status_code == 403
+        assert "admin token not configured" in unset.json()["detail"]

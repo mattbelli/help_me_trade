@@ -81,14 +81,48 @@ def test_mutations_rejected_when_api_token_unset() -> None:
 
 
 def test_non_trading_settings_put_with_normal_token(
-    scoped_client: TestClient, auth_token: str
+    scoped_client: TestClient, auth_token: str, isolated_settings
 ) -> None:
     response = scoped_client.put(
         "/api/settings",
         headers=_headers(auth_token),
-        json={"ai": {"provider": "mock"}},
+        json={"reports": {"morning_levels_enabled": True}},
     )
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"trading": {"max_daily_orders": 5}},
+        {"brokers": {"alpaca": {"enabled": True}}},
+        {"ai": {"provider": "mock"}},
+        {"research": {"effort": "standard"}},
+        {"alerts": {"max_push_per_day": 3}},
+        {"primary_broker": "alpaca"},
+    ],
+)
+def test_sensitive_settings_sections_require_admin(
+    scoped_client: TestClient,
+    auth_token: str,
+    admin_token: str,
+    isolated_settings,
+    patch: dict,
+) -> None:
+    denied = scoped_client.put(
+        "/api/settings",
+        headers=_headers(auth_token),
+        json=patch,
+    )
+    assert denied.status_code == 403
+    assert "admin token required" in denied.json()["detail"]
+
+    allowed = scoped_client.put(
+        "/api/settings",
+        headers=_headers(admin_token),
+        json=patch,
+    )
+    assert allowed.status_code == 200
 
 
 def test_trading_settings_put_requires_admin(

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from api.auth import verify_admin_token
 from db.accounts import account_is_execution_capable, get_account, list_accounts
 from db.strategies import get_strategy, list_strategies, update_strategy
 from signals.strategy_kinds import is_portfolio_kind
@@ -83,8 +84,14 @@ def api_regime_sleeves_status() -> dict[str, Any]:
 @router.put("/{strategy_id}")
 def api_update_strategy(
     strategy_id: str,
+    request: Request,
     body: dict[str, Any] = Body(...),
 ) -> dict[str, Any]:
+    try:
+        verify_admin_token(request)
+    except HTTPException as exc:
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
     if get_strategy(strategy_id) is None:
         return JSONResponse(status_code=404, content={"detail": "Strategy not found"})
 

@@ -676,3 +676,205 @@ async def test_saved_mode_session_persistence(monkeypatch):
     part_types = {p["type"] for p in assistant["parts"]}
     assert "tool-get_context" in part_types
     assert "text" in part_types
+
+
+@pytest.mark.asyncio
+async def test_expired_chat_approval_is_denied_and_marked_expired(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from db import base as db_base
+    from db import chat_approvals as ca
+
+    db = tmp_path / "chat_approvals.db"
+    monkeypatch.setattr(db_base, "DEFAULT_DB_PATH", db)
+    monkeypatch.setattr(ca, "DEFAULT_DB_PATH", db)
+
+    old_ts = (datetime.now(UTC) - timedelta(seconds=905)).isoformat()
+    monkeypatch.setattr(ca, "_now", lambda: old_ts)
+    ca.record_approval_request(
+        "apr_expired",
+        tool_call_id="c1",
+        tool_name="propose_order",
+        tool_input={"symbol": "AAPL", "side": "buy", "qty": 1},
+        db_path=db,
+    )
+
+    # Restore clock to now so the approval is past its 900s TTL.
+    monkeypatch.setattr(ca, "_now", db_base.now_iso)
+    executed: list = []
+
+    async def fake_execute(name, args):
+        executed.append(name)
+        return {"status": "submitted"}
+
+    llm = ScriptedLLM([ToolCallResult(text="unused", tool_calls=())])
+    events, run = await _collect(
+        _approval_resume_messages(approval_id="apr_expired"),
+        llm=llm,
+        monkeypatch=monkeypatch,
+        execute=fake_execute,
+    )
+
+    assert executed == []
+    assert any(e["type"] == "tool-output-denied" for e in events)
+    assert not any(e["type"] == "tool-output-available" for e in events)
+    assert "expired" in run.assistant_text.lower()
+
+    # Row must be stamped status='expired' and subsequent claims still return EXPIRED.
+    with db_base.connect(db) as conn:
+        row = conn.execute(
+            "SELECT status, consumed_at FROM chat_approvals WHERE approval_id = ?",
+            ("apr_expired",),
+        ).fetchone()
+    assert row is not None
+    assert row["status"] == ca.EXPIRED
+    assert row["consumed_at"] is not None
+    assert (
+        ca.claim_approval(
+            "apr_expired",
+            tool_call_id="c1",
+            tool_name="propose_order",
+            tool_input={"symbol": "AAPL", "side": "buy", "qty": 1},
+            db_path=db,
+        )
+        == ca.EXPIRED
+    )
+
+
+def test_web_chat_propose_order_approval_requires_admin_when_configured(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """When ADMIN_TOKEN is configured, approving propose_order via /api/chat
+    with only the shared API_TOKEN must be denied without consuming the ledger
+    row, while passing X-Admin-Token executes it."""
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+    from db import base as db_base
+    from db import chat_approvals as ca
+
+    db = tmp_path / "chat_admin.db"
+    monkeypatch.setattr(db_base, "DEFAULT_DB_PATH", db)
+    monkeypatch.setattr(ca, "DEFAULT_DB_PATH", db)
+    monkeypatch.setattr("api.auth.API_TOKEN", "shared-tok")
+    monkeypatch.setattr("api.auth.ADMIN_TOKEN", "admin-tok")
+
+    ca.record_approval_request(
+        "apr_admin_gate",
+        tool_call_id="c1",
+        tool_name="propose_order",
+        tool_input={"symbol": "AAPL", "side": "buy", "qty": 1},
+        db_path=db,
+    )
+    ca.record_approval_request(
+        "apr_rule_ok",
+        tool_call_id="c2",
+        tool_name="create_rule",
+        tool_input={"name": "watch", "symbol": "AAPL"},
+        db_path=db,
+    )
+
+    executed: list[tuple[str, dict]] = []
+
+    async def fake_execute(name, args):
+        executed.append((name, args))
+        return {"status": "submitted"}
+
+    monkeypatch.setattr("ai.chat.web_agent.execute_tool", fake_execute)
+    monkeypatch.setattr(
+        "ai.chat.web_agent.assemble_system_prompt",
+        lambda user_text, **_: _StubPrompt(),
+    )
+    monkeypatch.setattr(
+        "ai.chat.web_agent.get_llm",
+        lambda *, model=None: ScriptedLLM([ToolCallResult(text="Done.", tool_calls=())]),
+    )
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        # 1. Non-admin approval of propose_order -> denied, NOT executed, NOT claimed.
+        resp_denied = client.post(
+            "/api/chat",
+            headers={"X-API-Token": "shared-tok"},
+            json={
+                "messages": _approval_resume_messages(approval_id="apr_admin_gate"),
+                "mode": "temporary",
+            },
+        )
+        assert resp_denied.status_code == 200
+        denied_events = _events([resp_denied.text])
+        assert any(e["type"] == "tool-output-denied" for e in denied_events)
+        denied_text = "".join(
+            e["delta"] for e in denied_events if e["type"] == "text-delta"
+        )
+        assert "Admin token required to approve orders from web chat" in denied_text
+        assert executed == []
+
+        with db_base.connect(db) as conn:
+            row = conn.execute(
+                "SELECT status, consumed_at FROM chat_approvals WHERE approval_id = ?",
+                ("apr_admin_gate",),
+            ).fetchone()
+        assert row is not None and row["status"] == "pending" and row["consumed_at"] is None
+
+        # 2. Same approval card with X-Admin-Token -> claimed and executed.
+        resp_ok = client.post(
+            "/api/chat",
+            headers={"X-API-Token": "shared-tok", "X-Admin-Token": "admin-tok"},
+            json={
+                "messages": _approval_resume_messages(approval_id="apr_admin_gate"),
+                "mode": "temporary",
+            },
+        )
+        assert resp_ok.status_code == 200
+        assert '"type": "tool-output-available"' in resp_ok.text
+        assert executed == [("propose_order", {"symbol": "AAPL", "side": "buy", "qty": 1})]
+
+        # 3. Non-order approval tool (create_rule) still works with shared API_TOKEN.
+        rule_messages = [
+            _user("alert me"),
+            {
+                "role": "assistant",
+                "parts": [
+                    {
+                        "type": "tool-create_rule",
+                        "toolCallId": "c2",
+                        "input": {"name": "watch", "symbol": "AAPL"},
+                        "state": "approval-responded",
+                        "approval": {"id": "apr_rule_ok", "approved": True},
+                    }
+                ],
+            },
+        ]
+        resp_rule = client.post(
+            "/api/chat",
+            headers={"X-API-Token": "shared-tok"},
+            json={"messages": rule_messages, "mode": "temporary"},
+        )
+        assert resp_rule.status_code == 200
+        assert '"type": "tool-output-available"' in resp_rule.text
+        assert ("create_rule", {"name": "watch", "symbol": "AAPL"}) in executed
+
+        # 4. Fail-closed when API_TOKEN is set but ADMIN_TOKEN is missing.
+        ca.record_approval_request(
+            "apr_no_admin_cfg",
+            tool_call_id="c1",
+            tool_name="propose_order",
+            tool_input={"symbol": "AAPL", "side": "buy", "qty": 1},
+            db_path=db,
+        )
+        monkeypatch.setattr("api.auth.ADMIN_TOKEN", "")
+        resp_closed = client.post(
+            "/api/chat",
+            headers={"X-API-Token": "shared-tok"},
+            json={
+                "messages": _approval_resume_messages(approval_id="apr_no_admin_cfg"),
+                "mode": "temporary",
+            },
+        )
+        assert resp_closed.status_code == 200
+        assert any(
+            e["type"] == "tool-output-denied" for e in _events([resp_closed.text])
+        )
+        assert len(executed) == 2
