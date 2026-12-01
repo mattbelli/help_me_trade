@@ -43,6 +43,13 @@ MINIMUM_MOMENTUM_TARGET = 50
 # some leg is persistently rejecting (e.g. buying-power exhaustion) and rejected orders bypass
 # the 900s dedup — so without a bound it retries that leg every scan forever. Give up after this.
 MAX_REBALANCE_AGE_SECONDS = 1800  # 30 min
+# A snapshot older than this cannot prove a symbol is ABSENT from the account — a
+# poll gap would read every holding as gone and mass-sell the book. Older than this,
+# fall back to the managed rows (the pre-snapshot behavior).
+_SNAPSHOT_MAX_AGE_SECONDS = 300
+# Never reconcile a managed row against a snapshot taken before the row existed:
+# a fill's managed row can reach the ledger a poll cycle before the position does.
+_MANAGED_ROW_RECONCILE_GRACE_SECONDS = 600
 
 
 def _rebalance_run_age(run: dict[str, Any]) -> float:
@@ -220,35 +227,104 @@ def _latest_close(symbol: str, *, db_path: Path) -> Decimal | None:
     return Decimal(str(closes[-1]))
 
 
+def _account_snapshot(
+    account_id: str | None,
+    *,
+    db_path: Path,
+) -> dict[str, Any] | None:
+    """Newest snapshot for the strategy's bound account (never another account's)."""
+    if not account_id:
+        return None
+    account = get_account(str(account_id), db_path=db_path)
+    if account is None:
+        return None
+    broker = str(account["broker"]).strip().lower()
+    return get_latest_snapshot(broker, account_id=str(account_id), db_path=db_path)
+
+
+def _snapshot_is_fresh(snapshot: dict[str, Any] | None) -> bool:
+    if not snapshot:
+        return False
+    captured = snapshot.get("captured_at")
+    if not captured:
+        return False
+    try:
+        age = (datetime.now(UTC) - datetime.fromisoformat(str(captured))).total_seconds()
+    except (ValueError, TypeError):
+        return False
+    return age <= _SNAPSHOT_MAX_AGE_SECONDS
+
+
+def _snapshot_trusts_absence(snapshot: dict[str, Any] | None) -> bool:
+    """Can this snapshot prove a symbol is GONE from the account?
+
+    A fresh positions list may. An EMPTY list is trusted only when the account
+    reports itself all-cash (portfolio ≈ cash) — a legitimately liquidated
+    account. An empty list with non-cash portfolio value is a broken/partial
+    response; treating it as truth would close every managed row and re-buy the
+    whole book. Absence is never trusted from a stale snapshot.
+    """
+    if not _snapshot_is_fresh(snapshot):
+        return False
+    if snapshot.get("positions"):
+        return True
+    account = snapshot.get("account") or {}
+    try:
+        portfolio = Decimal(str(account.get("portfolio_value") or 0))
+        cash = Decimal(str(account.get("cash") or 0))
+    except Exception:
+        return False
+    return portfolio > 0 and cash >= portfolio
+
+
+def _snapshot_holdings(snapshot: dict[str, Any] | None) -> dict[str, Decimal]:
+    holdings: dict[str, Decimal] = {}
+    if not snapshot:
+        return holdings
+    for pos in snapshot.get("positions") or []:
+        if str(pos.get("side", "")).lower() != "long":
+            continue
+        sym = str(pos.get("symbol", "")).strip().upper()
+        if not sym:
+            continue
+        try:
+            qty = Decimal(str(pos.get("qty", 0)))
+        except Exception:
+            continue
+        if qty > 0:
+            holdings[sym] = qty
+    return holdings
+
+
 def _held_qty_map(
     strategy_id: str,
     account_id: str | None,
     *,
     db_path: Path,
 ) -> dict[str, Decimal]:
-    snapshot_qty: dict[str, Decimal] = {}
-    if account_id:
-        account = get_account(str(account_id), db_path=db_path)
-        if account is not None:
-            broker = str(account["broker"]).strip().lower()
-            snapshot = get_latest_snapshot(
-                broker, account_id=str(account_id), db_path=db_path
-            )
-            if snapshot:
-                for pos in snapshot.get("positions") or []:
-                    if str(pos.get("side", "")).lower() != "long":
-                        continue
-                    sym = str(pos.get("symbol", "")).strip().upper()
-                    if not sym:
-                        continue
-                    snapshot_qty[sym] = Decimal(str(pos.get("qty", 0)))
+    """Quantity held per symbol for this strategy.
+
+    With a FRESH broker snapshot, the broker is authoritative: a managed row whose
+    symbol is absent from the snapshot is a phantom (delisted / acquired position)
+    and must NOT be sold. That stale-row fallback is exactly what kept EA and WBD
+    sell orders retrying every scan after those assets went inactive. When the
+    snapshot is missing or stale we keep the old advisory-row fallback, because
+    absence in a stale snapshot proves nothing.
+    """
+    snapshot = _account_snapshot(account_id, db_path=db_path)
+    broker_truth = _snapshot_trusts_absence(snapshot)
+    snapshot_qty = _snapshot_holdings(snapshot)
 
     held: dict[str, Decimal] = {}
     for row in list_open_positions(db_path=db_path):
         if row["strategy_id"] != strategy_id:
             continue
         sym = str(row["symbol"]).strip().upper()
-        if sym in snapshot_qty and snapshot_qty[sym] > 0:
+        if broker_truth:
+            qty = snapshot_qty.get(sym)
+            if not qty or qty <= 0:
+                continue
+        elif sym in snapshot_qty and snapshot_qty[sym] > 0:
             qty = snapshot_qty[sym]
         elif row.get("qty"):
             qty = Decimal(str(row["qty"]))
@@ -257,6 +333,55 @@ def _held_qty_map(
         if qty > 0:
             held[sym] = qty
     return held
+
+
+def _reconcile_absent_positions(
+    strategy_id: str,
+    account_id: str,
+    *,
+    db_path: Path,
+) -> int:
+    """Close managed rows the broker says we do not hold.
+
+    A delisting/acquisition removes the broker position without a sell fill, so the
+    managed row would otherwise stay open forever and be planned as a sell every
+    rebalance. Only a FRESH snapshot may prove absence, and never for a row younger
+    than the snapshot grace (its fill may not have hit the last poll yet).
+    """
+    snapshot = _account_snapshot(account_id, db_path=db_path)
+    if not _snapshot_trusts_absence(snapshot):
+        return 0
+    snapshot_qty = _snapshot_holdings(snapshot)
+    now = datetime.now(UTC)
+    closed = 0
+    for row in list_open_positions(account_id=str(account_id), db_path=db_path):
+        if row["strategy_id"] != strategy_id:
+            continue
+        sym = str(row["symbol"]).strip().upper()
+        if sym in snapshot_qty:
+            continue
+        try:
+            row_age = (
+                now - datetime.fromisoformat(str(row.get("created_at")))
+            ).total_seconds()
+        except (ValueError, TypeError):
+            continue  # unparsable timestamp — never close on that uncertainty
+        if row_age < _MANAGED_ROW_RECONCILE_GRACE_SECONDS:
+            continue
+        close_position(
+            str(row["id"]),
+            reason="broker_position_missing",
+            db_path=db_path,
+        )
+        closed += 1
+        logger.warning(
+            "Momentum rebalance: closed managed row %s %s — absent from broker "
+            "snapshot at %s (delisted / acquired position)",
+            row["id"],
+            sym,
+            snapshot.get("captured_at"),
+        )
+    return closed
 
 
 def _compute_rebalance_plan(
@@ -351,6 +476,36 @@ def _open_position_id(
     return None
 
 
+def _is_not_fractionable(exc: Exception) -> bool:
+    """Alpaca rejects a fractional qty on a non-fractionable name (40310000)."""
+    return "not fractionable" in str(exc).lower()
+
+
+async def _submit_buy(
+    *,
+    sid: str,
+    account_id: str,
+    broker_name: str,
+    symbol: str,
+    qty: Decimal,
+    db_path: Path,
+) -> None:
+    intent = OrderIntent(
+        proposal_id=f"auto_entry|{sid}|{now_iso()}",
+        session_id=None,
+        symbol=symbol,
+        side="buy",
+        qty=qty,
+        order_type="market",
+        limit_price=None,
+        broker=broker_name,
+        asset_class="us_equity",
+        account_id=account_id,
+        rebalance=True,
+    )
+    await ExecutionService.submit(intent, db_path=db_path)
+
+
 async def execute_rebalance(
     strategy: dict[str, Any],
     *,
@@ -377,6 +532,11 @@ async def execute_rebalance(
         return {"status": "no_account", "month": month}
 
     broker_name = str(account["broker"]).strip().lower()
+
+    # Stale managed rows (delisted/acquired positions) would otherwise be planned
+    # as sells and rejected forever. Reconcile against the broker before any plan
+    # or resume so the diff sees real holdings only.
+    reconciled = _reconcile_absent_positions(sid, str(account_id), db_path=db_path)
 
     existing_run = get_run(sid, month, db_path=db_path)
     if existing_run is not None and existing_run.get("status") == "complete":
@@ -580,29 +740,67 @@ async def execute_rebalance(
             db_path=db_path,
         ):
             continue
-        intent = OrderIntent(
-            proposal_id=f"auto_entry|{sid}|{now_iso()}",
-            session_id=None,
-            symbol=symbol,
-            side="buy",
-            qty=qty,
-            order_type="market",
-            limit_price=None,
-            broker=broker_name,
-            asset_class="us_equity",
-            account_id=str(account_id),
-            rebalance=True,
-        )
         try:
-            await ExecutionService.submit(intent, db_path=db_path)
+            await _submit_buy(
+                sid=sid,
+                account_id=str(account_id),
+                broker_name=broker_name,
+                symbol=symbol,
+                qty=qty,
+                db_path=db_path,
+            )
             deployed += qty * price
             run_total += leg_notional
             nb += 1
         except RiskRejectedError as exc:
-            logger.warning(
-                "Momentum rebalance buy rejected for %s: %s", symbol, exc
-            )
-            failed += 1
+            whole_qty = qty.to_integral_value(rounding=ROUND_FLOOR)
+            if not _is_not_fractionable(exc) or whole_qty >= qty:
+                logger.warning(
+                    "Momentum rebalance buy rejected for %s: %s", symbol, exc
+                )
+                failed += 1
+            elif whole_qty <= 0:
+                # Not fractionable and the per-name budget buys less than one
+                # share — no executable order exists, so skip the leg (never let
+                # it hold the whole run 'executing' until the abandon timeout).
+                skipped_legs += 1
+                logger.warning(
+                    "Momentum rebalance buy skipped for %s — not fractionable and "
+                    "the per-name budget buys less than one whole share",
+                    symbol,
+                )
+            else:
+                logger.info(
+                    "Momentum rebalance buy %s retried at %s whole shares "
+                    "(asset is not fractionable; planned %s)",
+                    symbol,
+                    whole_qty,
+                    qty,
+                )
+                try:
+                    await _submit_buy(
+                        sid=sid,
+                        account_id=str(account_id),
+                        broker_name=broker_name,
+                        symbol=symbol,
+                        qty=whole_qty,
+                        db_path=db_path,
+                    )
+                    deployed += whole_qty * price
+                    run_total += whole_qty * price
+                    nb += 1
+                except RiskRejectedError as retry_exc:
+                    logger.warning(
+                        "Momentum rebalance buy rejected for %s at whole shares: %s",
+                        symbol,
+                        retry_exc,
+                    )
+                    failed += 1
+                except Exception:
+                    logger.exception(
+                        "Momentum rebalance buy failed for %s at whole shares", symbol
+                    )
+                    failed += 1
         except Exception:
             logger.exception(
                 "Momentum rebalance buy failed for %s", symbol
@@ -617,6 +815,7 @@ async def execute_rebalance(
             "bought": nb,
             "sold": ns,
             "failed": failed,
+            "reconciled": reconciled,
         }
 
     complete_run(sid, month, db_path=db_path)
@@ -628,13 +827,16 @@ async def execute_rebalance(
 
     nh = len(target_syms)
     mode = trading_config()["execution_mode"]
-    skipped_note = f", {skipped_legs} leg(s) skipped (no price)" if skipped_legs else ""
+    skipped_note = f", {skipped_legs} leg(s) skipped" if skipped_legs else ""
+    reconciled_note = (
+        f", {reconciled} stale row(s) reconciled" if reconciled else ""
+    )
     await notify(
         kind="rebalance",
         title=f"Momentum rebalance complete: {sid} {month}",
         body=(
-            f"Bought {nb}, sold {ns}, holding {nh}{skipped_note} · "
-            f"~${float(deployed):,.0f} [{mode}]"
+            f"Bought {nb}, sold {ns}, holding {nh}{skipped_note}"
+            f"{reconciled_note} · ~${float(deployed):,.0f} [{mode}]"
         ),
         severity="success",
         strategy_id=sid,
@@ -647,6 +849,7 @@ async def execute_rebalance(
             "held": nh,
             "deployed_usd": float(deployed),
             "execution_mode": mode,
+            "reconciled": reconciled,
         },
         db_path=db_path,
     )
@@ -656,4 +859,5 @@ async def execute_rebalance(
         "bought": nb,
         "sold": ns,
         "held": nh,
+        "reconciled": reconciled,
     }

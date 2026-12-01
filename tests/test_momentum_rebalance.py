@@ -560,3 +560,239 @@ async def test_rebalance_deferred_when_market_closed(tmp_path: Path, monkeypatch
 
     assert result["status"] == "market_closed"
     submit.assert_not_called()
+
+
+def _age_managed_row(db: Path, symbol: str, *, created_at: str) -> None:
+    from db.base import connect
+
+    with connect(db) as conn:
+        conn.execute(
+            "UPDATE managed_positions SET created_at = ?, entry_date = ? WHERE symbol = ?",
+            (created_at, created_at, symbol),
+        )
+        conn.commit()
+
+
+def _fresh_snapshot(*, captured_at: str, positions: list[dict]) -> dict:
+    return {
+        "captured_at": captured_at,
+        "positions": positions,
+        "account": {"portfolio_value": 1000.0, "cash": 1000.0},
+        "account_id": "acct_x",
+    }
+
+
+@pytest.mark.asyncio
+async def test_absent_broker_position_not_sold_and_row_reconciled(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A managed row whose symbol is absent from a FRESH broker snapshot is a phantom
+    (delisted / acquired): never submit a sell for it, and close the stale row so the
+    book stops carrying it."""
+    from datetime import UTC, datetime
+
+    db, account_id = _init_db(tmp_path)
+    _patch_db(monkeypatch, db)
+    upsert_daily_bars(_bar_row("AAA"), db_path=db)
+
+    record_open_position(
+        account_id=account_id,
+        symbol="ZZZ",
+        strategy_id="momentum_sp500",
+        qty="3",
+        exit_mode="propose",
+        params={},
+        db_path=db,
+    )
+    _age_managed_row(db, "ZZZ", created_at="2026-01-01T00:00:00+00:00")
+
+    monkeypatch.setattr(
+        "signals.momentum.get_latest_snapshot",
+        lambda *a, **k: _fresh_snapshot(
+            captured_at=datetime.now(UTC).isoformat(), positions=[]
+        ),
+    )
+    submit_mock = _mock_submit(monkeypatch)
+    monkeypatch.setattr("signals.momentum.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr("signals.momentum.notify", AsyncMock(return_value=0))
+    monkeypatch.setattr(
+        "signals.momentum.production_target_set",
+        lambda **kwargs: [{"symbol": "AAA"}]
+        + [{"symbol": f"F{i:02d}"} for i in range(49)],
+    )
+
+    strategy = get_strategy("momentum_sp500", db_path=db)
+    result = await execute_rebalance(strategy, db_path=db)
+
+    assert result["status"] == "rebalanced"
+    assert [c.args[0].symbol for c in submit_mock.await_args_list] == ["AAA"]
+
+    from db.base import connect
+
+    with connect(db) as conn:
+        row = conn.execute(
+            "SELECT status, close_reason FROM managed_positions WHERE symbol = 'ZZZ'"
+        ).fetchone()
+    assert row["status"] == "closed"
+    assert row["close_reason"] == "broker_position_missing"
+
+
+@pytest.mark.asyncio
+async def test_stale_snapshot_does_not_reconcile_or_hide_held(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A stale snapshot proves nothing: keep the managed-row fallback so a polling gap
+    neither sells phantom names nor hides real holdings."""
+    from datetime import UTC, datetime, timedelta
+
+    db, account_id = _init_db(tmp_path)
+    _patch_db(monkeypatch, db)
+    upsert_daily_bars(_bar_row("AAA"), db_path=db)
+    record_open_position(
+        account_id=account_id,
+        symbol="ZZZ",
+        strategy_id="momentum_sp500",
+        qty="3",
+        exit_mode="propose",
+        params={},
+        db_path=db,
+    )
+
+    stale_at = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    monkeypatch.setattr(
+        "signals.momentum.get_latest_snapshot",
+        lambda *a, **k: _fresh_snapshot(captured_at=stale_at, positions=[]),
+    )
+    month = _current_rebalance_month()
+    start_run(
+        "momentum_sp500",
+        month,
+        {"sells": [{"symbol": "ZZZ", "qty": "3"}], "buys": []},
+        db_path=db,
+    )
+    submit_mock = _mock_submit(monkeypatch)
+    monkeypatch.setattr("signals.momentum.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr("signals.momentum.notify", AsyncMock(return_value=0))
+    monkeypatch.setattr(
+        "signals.momentum.production_target_set", lambda **kwargs: [{"symbol": "AAA"}]
+    )
+
+    strategy = get_strategy("momentum_sp500", db_path=db)
+    result = await execute_rebalance(strategy, db_path=db)
+
+    assert result["status"] == "rebalanced"
+    assert [c.args[0].symbol for c in submit_mock.await_args_list] == ["ZZZ"]
+    from db.base import connect
+
+    with connect(db) as conn:
+        row = conn.execute(
+            "SELECT status FROM managed_positions WHERE symbol = 'ZZZ'"
+        ).fetchone()
+    assert row["status"] == "closed"  # closed by the successful sell, not reconciliation
+
+
+@pytest.mark.asyncio
+async def test_not_fractionable_buy_retried_with_whole_shares(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Alpaca rejects a fractional qty for a non-fractionable name (40310000). Retry
+    the SAME leg at whole shares instead of letting the run fail and abandon."""
+    from trading.models import RiskRejectedError
+
+    db, _account_id = _init_db(tmp_path)
+    _patch_db(monkeypatch, db)
+    upsert_daily_bars(_bar_row("AAA", price=100.0), db_path=db)
+    month = _current_rebalance_month()
+    start_run(
+        "momentum_sp500",
+        month,
+        {"sells": [], "buys": [{"symbol": "AAA", "qty": "3.5"}]},
+        db_path=db,
+    )
+    submit = AsyncMock(
+        side_effect=[
+            RiskRejectedError(
+                'POST /v2/orders failed (403): {"code":40310000,'
+                '"message":"asset \\"AAA\\" is not fractionable"}'
+            ),
+            ExecutionResult(
+                execution_id="exec_retry",
+                broker_order_id=None,
+                execution_mode="paper",
+                status="submitted",
+                dry_run_log=None,
+            ),
+        ]
+    )
+    monkeypatch.setattr("trading.execution_service.ExecutionService.submit", submit)
+    monkeypatch.setattr("signals.momentum.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr("signals.momentum.notify", AsyncMock(return_value=0))
+    monkeypatch.setattr(
+        "signals.momentum.production_target_set", lambda **kwargs: [{"symbol": "AAA"}]
+    )
+
+    strategy = get_strategy("momentum_sp500", db_path=db)
+    result = await execute_rebalance(strategy, db_path=db)
+
+    assert result["status"] == "rebalanced"
+    assert result["bought"] == 1
+    qty_calls = [str(c.args[0].qty) for c in submit.await_args_list]
+    assert qty_calls == ["3.5", "3"]
+
+
+@pytest.mark.asyncio
+async def test_empty_inconsistent_snapshot_never_reconciles_book(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A fresh snapshot whose positions are empty while the account still reports
+    non-cash portfolio value is a broken response, not proof every holding vanished.
+    Never close the book or hide holdings on that."""
+    from datetime import UTC, datetime
+
+    db, account_id = _init_db(tmp_path)
+    _patch_db(monkeypatch, db)
+    upsert_daily_bars(_bar_row("AAA"), db_path=db)
+    record_open_position(
+        account_id=account_id,
+        symbol="ZZZ",
+        strategy_id="momentum_sp500",
+        qty="3",
+        exit_mode="propose",
+        params={},
+        db_path=db,
+    )
+    month = _current_rebalance_month()
+    start_run(
+        "momentum_sp500",
+        month,
+        {"sells": [{"symbol": "ZZZ", "qty": "3"}], "buys": []},
+        db_path=db,
+    )
+    monkeypatch.setattr(
+        "signals.momentum.get_latest_snapshot",
+        lambda *a, **k: {
+            "captured_at": datetime.now(UTC).isoformat(),
+            "positions": [],
+            "account": {"portfolio_value": 50000.0, "cash": 1000.0},
+        },
+    )
+    submit_mock = _mock_submit(monkeypatch)
+    monkeypatch.setattr("signals.momentum.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr("signals.momentum.notify", AsyncMock(return_value=0))
+    monkeypatch.setattr(
+        "signals.momentum.production_target_set", lambda **kwargs: [{"symbol": "AAA"}]
+    )
+
+    strategy = get_strategy("momentum_sp500", db_path=db)
+    result = await execute_rebalance(strategy, db_path=db)
+
+    assert result["status"] == "rebalanced"
+    assert [c.args[0].symbol for c in submit_mock.await_args_list] == ["ZZZ"]
+    from db.base import connect
+
+    with connect(db) as conn:
+        row = conn.execute(
+            "SELECT status FROM managed_positions WHERE symbol = 'ZZZ'"
+        ).fetchone()
+    assert row["status"] == "closed"  # closed by the sell, not by a bad reconcile
+    assert result["reconciled"] == 0
