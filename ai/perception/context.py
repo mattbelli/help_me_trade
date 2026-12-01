@@ -212,7 +212,7 @@ def _compact_decision_score(raw: dict[str, Any] | None) -> dict[str, Any] | None
         return None
     out: dict[str, Any] = {"top_factors": raw.get("top_factors")}
     win_prob = raw.get("win_prob")
-    if not raw.get("sufficient") or win_prob is None:
+    if not raw.get("sufficient") or raw.get("low_confidence") or win_prob is None:
         out["calibration"] = "unproven"
         return out
     out["calibration"] = "calibrated"

@@ -127,9 +127,10 @@ def score_features(features: dict, artifacts: dict) -> dict:
     win_prob = _apply_platt(raw, calibrator)
 
     bucket = _find_ev_bucket(win_prob, ev_table) or {}
-    ev_raw = bucket.get("ev")
-    ci_lo_raw = bucket.get("wilson_ci_lo")
-    ci_hi_raw = bucket.get("wilson_ci_hi")
+    sufficient = bool(bucket.get("sufficient", False))
+    ev_raw = bucket.get("ev") if sufficient else None
+    ci_lo_raw = bucket.get("wilson_ci_lo") if sufficient else None
+    ci_hi_raw = bucket.get("wilson_ci_hi") if sufficient else None
 
     honesty = meta.get("honesty") or {}
     base_rate_raw = meta.get("base_rate")
@@ -140,7 +141,7 @@ def score_features(features: dict, artifacts: dict) -> dict:
         "ev_pct": round(float(ev_raw), 2) if ev_raw is not None else None,
         "ci_low": round(float(ci_lo_raw), 4) if ci_lo_raw is not None else None,
         "ci_high": round(float(ci_hi_raw), 4) if ci_hi_raw is not None else None,
-        "sufficient": bool(bucket.get("sufficient", False)),
+        "sufficient": sufficient,
         "base_rate": round(float(base_rate_raw), 4) if base_rate_raw is not None else None,
         "low_confidence": bool(honesty.get("low_confidence", True)),
         "brier": round(float(brier_raw), 4) if brier_raw is not None else None,

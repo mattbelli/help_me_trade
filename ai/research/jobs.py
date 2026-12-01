@@ -6,6 +6,7 @@ import asyncio
 import logging
 import threading
 import uuid
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -83,8 +84,20 @@ def append_progress_event(
 
 
 _jobs: dict[str, ResearchJob] = {}
-_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+_tasks: set[asyncio.Task[Any]] = set()
+_semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
 _lock = asyncio.Lock()
+
+
+def _loop_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _semaphores.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+        _semaphores[loop] = sem
+    return sem
 
 
 def get_job(job_id: str) -> ResearchJob | None:
@@ -111,14 +124,14 @@ def list_jobs(*, limit: int = 10) -> list[dict[str, Any]]:
     return [_job_summary(job) for job in jobs[:limit]]
 
 
-async def enqueue_research(
+def _create_job_record(
     *,
     topic: str,
     symbol: str | None = None,
     depth: str = "standard",
     recipe: str = "single_stock",
     symbols: list[str] | None = None,
-) -> str:
+) -> ResearchJob:
     job_id = uuid.uuid4().hex[:12]
     job = ResearchJob(
         id=job_id,
@@ -128,10 +141,35 @@ async def enqueue_research(
         recipe=recipe,
         symbols=symbols,
     )
+    _jobs[job_id] = job
+    return job
+
+
+def _schedule_job(loop: asyncio.AbstractEventLoop, job_id: str) -> asyncio.Task[None]:
+    task = loop.create_task(_run_job(job_id))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return task
+
+
+async def enqueue_research(
+    *,
+    topic: str,
+    symbol: str | None = None,
+    depth: str = "standard",
+    recipe: str = "single_stock",
+    symbols: list[str] | None = None,
+) -> str:
     async with _lock:
-        _jobs[job_id] = job
-    asyncio.create_task(_run_job(job_id))
-    return job_id
+        job = _create_job_record(
+            topic=topic,
+            symbol=symbol,
+            depth=depth,
+            recipe=recipe,
+            symbols=symbols,
+        )
+    _schedule_job(asyncio.get_running_loop(), job.id)
+    return job.id
 
 
 def submit_research_job(
@@ -146,41 +184,25 @@ def submit_research_job(
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(
-            enqueue_research(
-                topic=topic,
-                symbol=symbol,
-                depth=depth,
-                recipe=recipe,
-                symbols=symbols,
-            )
-        )
+        loop = None
 
-    if loop.is_running():
-        import concurrent.futures
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(
-                lambda: asyncio.run(
-                    enqueue_research(
-                        topic=topic,
-                        symbol=symbol,
-                        depth=depth,
-                        recipe=recipe,
-                        symbols=symbols,
-                    )
-                )
-            ).result()
-
-    return loop.run_until_complete(
-        enqueue_research(
-            topic=topic,
-            symbol=symbol,
-            depth=depth,
-            recipe=recipe,
-            symbols=symbols,
-        )
+    job = _create_job_record(
+        topic=topic,
+        symbol=symbol,
+        depth=depth,
+        recipe=recipe,
+        symbols=symbols,
     )
+    if loop is not None and loop.is_running():
+        _schedule_job(loop, job.id)
+        return job.id
+
+    threading.Thread(
+        target=lambda: asyncio.run(_run_job(job.id)),
+        name=f"research-job-{job.id}",
+        daemon=True,
+    ).start()
+    return job.id
 
 
 async def cancel_job(job_id: str) -> bool:
@@ -197,7 +219,7 @@ async def _run_job(job_id: str) -> None:
     if job is None or job.status == "cancelled":
         return
 
-    async with _semaphore:
+    async with _loop_semaphore():
         job = _jobs.get(job_id)
         if job is None or job.status == "cancelled":
             return

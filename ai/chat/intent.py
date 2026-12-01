@@ -20,8 +20,15 @@ _ORDER_FOR_SHARES = re.compile(
     r"\b(?:place\s+(?:an?\s+)?order|order)\s+for\s+\d+\s+[A-Za-z]{1,5}\s+shares?\b",
     re.IGNORECASE,
 )
-_ORDER_OPTION = re.compile(
-    r"\b(call|put|contract|strike|expir)\b",
+_OPT_NOUN = r"(?:calls?|puts?|contracts?|options?|\d+(?:\.\d+)?\s*[cp])"
+_ORDER_OPTION_ACTION = re.compile(
+    rf"\b(?:buy|sell|purchase|short|roll|trim|propose|place|submit)\b[\s\S]{{0,80}}\b{_OPT_NOUN}\b",
+    re.IGNORECASE,
+)
+_ORDER_OPTION_OPEN_CLOSE = re.compile(
+    r"\b(?:(?:buy|sell)\s+to\s+(?:open|close)"
+    rf"|close\s+(?:out\s+)?(?:my|the|all|\d+)\b[\s\S]{{0,60}}\b(?:positions?|{_OPT_NOUN})"
+    rf"|open\s+(?:a|an|\d+)\b[\s\S]{{0,60}}\b{_OPT_NOUN})\b",
     re.IGNORECASE,
 )
 
@@ -35,7 +42,8 @@ def looks_like_order_intent(user_text: str) -> bool:
         or _ORDER_INTENT_TICKER.search(text)
         or _ORDER_INTENT_EXPLICIT.search(text)
         or _ORDER_FOR_SHARES.search(text)
-        or _ORDER_OPTION.search(text)
+        or _ORDER_OPTION_ACTION.search(text)
+        or _ORDER_OPTION_OPEN_CLOSE.search(text)
     )
 
 

@@ -10,6 +10,17 @@
  ],
  "cards": [
   {
+   "num": 356,
+   "id": "round-4-inverted-honesty-gate-ai-chat-research-c",
+   "title": "Round 4: Inverted honesty gate, AI/chat/research crash fixes & web/mobile UX bugs",
+   "lane": "done",
+   "type": "bug",
+   "priority": "p0",
+   "owner": "agy",
+   "updated_at": "2026-12-01",
+   "notes": "Fixed inverted honesty gate (strategy_stats/decision_scorer/push/perception/tools), MAX_ITERATIONS 422 flatten, DeepSeek max_tokens starvation + reflection raw-JSON leak, start_research zombie loop, call/put intent false positives, pipeline_audit oldest-first index, mobile updateStrategy 405, chart drag-outside revert, Trade Ticket channel sync, and failure-as-success proposal banners."
+  },
+  {
    "num": 355,
    "id": "round-3-sqlite-stability-event-loop-offloads-exe",
    "title": "Round 3: SQLite stability, event-loop offloads & execution/risk chokepoint fixes",

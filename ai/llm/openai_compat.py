@@ -71,6 +71,43 @@ def _serialize_message(m: LLMMessage) -> dict[str, Any]:
     return {"role": m.role, "content": m.content}
 
 
+def _serialize_plain_messages(messages: list[LLMMessage]) -> list[dict[str, Any]]:
+    """Serialize messages for tool-free ``complete()`` / ``stream()`` calls.
+
+    Plain conversations pass through verbatim. If a caller passes tool-calling
+    messages (``tool_calls`` or ``role="tool"``) to a no-tools endpoint, flatten
+    them into plain assistant/user text turns so providers never reject orphan
+    ``role="tool"`` entries or ``tool_calls`` without ``tools``.
+    """
+    if not any(m.role == "tool" or m.tool_calls for m in messages):
+        return [{"role": m.role, "content": m.content} for m in messages]
+
+    out: list[dict[str, Any]] = []
+
+    def _push(role: str, content: str) -> None:
+        if out and out[-1]["role"] == role and role in ("user", "assistant"):
+            sep = "\n\n" if out[-1]["content"] and content else ""
+            out[-1] = {"role": role, "content": f"{out[-1]['content']}{sep}{content}"}
+        else:
+            out.append({"role": role, "content": content})
+
+    for m in messages:
+        if m.role == "system":
+            out.append({"role": "system", "content": m.content})
+        elif m.role == "tool":
+            _push("user", f"[Tool result ({m.name or 'tool'})]: {m.content}")
+        elif m.role == "assistant":
+            text = (m.content or "").strip()
+            if m.tool_calls and not text:
+                called = ", ".join(tc.name for tc in m.tool_calls if tc.name) or "tool"
+                text = f"[Called tools: {called}]"
+            if text:
+                _push("assistant", text)
+        else:
+            _push(m.role, m.content)
+    return out
+
+
 def _parse_tool_call(raw: dict[str, Any]) -> ToolCall:
     """Parse one provider tool_call entry into a ToolCall.
 
@@ -166,7 +203,7 @@ class OpenAICompatibleLLM:
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self._model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": _serialize_plain_messages(messages),
             "max_tokens": max_tokens,
         }
         if stream:

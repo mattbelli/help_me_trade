@@ -7,6 +7,7 @@ from typing import Any
 
 from ai.llm.base import LLMMessage
 from ai.llm.factory import get_llm
+from ai.llm.structured import effective_max_tokens
 from ai.memories.retrieval import retrieve_relevant_memories
 from portfolio.analytics import compute_portfolio_analytics
 
@@ -88,4 +89,4 @@ def build_insight_messages(snapshot: dict[str, Any]) -> list[LLMMessage]:
 async def generate_insight_paragraph(snapshot: dict[str, Any]) -> str:
     llm = get_llm()
     messages = build_insight_messages(snapshot)
-    return await llm.acomplete(messages, max_tokens=300)
+    return await llm.acomplete(messages, max_tokens=effective_max_tokens(llm, 1024))

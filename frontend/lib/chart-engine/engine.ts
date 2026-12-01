@@ -362,13 +362,17 @@ export class ChartEngine {
 
   private onPointerDown = (e: PointerEvent): void => {
     if (e.button !== 0 || this.bars.length === 0) return;
-    this.container.setPointerCapture(e.pointerId);
     const { x, y } = this.localPoint(e);
     if (this.drawMode) {
       // Any click while drawing goes to the draw — never an axis-scale drag
       // (placing a point near "now" is right where the price axis begins).
       this.handleDrawClick(x, y);
       return;
+    }
+    try {
+      this.container.setPointerCapture(e.pointerId);
+    } catch {
+      // Synthetic pointer events may not carry a live pointerId.
     }
     const region = this.regionAt(x, y);
     if (region === "priceAxis") {
@@ -554,13 +558,19 @@ export class ChartEngine {
   };
 
   private onPointerUp = (e: PointerEvent): void => {
-    if (this.container.hasPointerCapture(e.pointerId)) {
-      this.container.releasePointerCapture(e.pointerId);
+    if (this.container.hasPointerCapture?.(e.pointerId)) {
+      try {
+        this.container.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore synthetic / uncaptured pointer events.
+      }
     }
+    const { x, y } = this.localPoint(e);
+    const outside = x < 0 || x > this.width || y < 0 || y > this.height;
     if (this.lineDrag) {
       const { id, line, startPrice } = this.lineDrag;
       this.lineDrag = null;
-      if (e.type === "pointercancel") {
+      if (e.type === "pointercancel" || outside) {
         line.price = startPrice;
         this.invalidate("scene");
       } else if (line.price !== startPrice) {
@@ -576,7 +586,7 @@ export class ChartEngine {
         seg.b.time !== startB.time ||
         seg.b.price !== startB.price ||
         seg.parallelOffset !== startOffset;
-      if (e.type === "pointercancel") {
+      if (e.type === "pointercancel" || outside) {
         this.revertSegment(seg, startA, startB, startOffset);
       } else if (moved) {
         this.onSegmentDragEnd?.(id, {
