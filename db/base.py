@@ -28,9 +28,15 @@ SLOW_TXN_MS = int(os.environ.get("HMT_SLOW_TXN_MS", "1500"))
 
 
 class _TimedConnection(sqlite3.Connection):
-    """sqlite3.Connection that logs write transactions held past SLOW_TXN_MS."""
+    """sqlite3.Connection that logs write transactions held past SLOW_TXN_MS
+    and closes automatically when its outermost ``with`` context exits."""
 
     _txn_started: float | None = None
+    _ctx_depth: int = 0
+
+    def __enter__(self):  # noqa: ANN204
+        self._ctx_depth += 1
+        return super().__enter__()
 
     def _stamp(self) -> None:
         # in_transaction only flips True on DML (legacy isolation), so read-only
@@ -68,10 +74,12 @@ class _TimedConnection(sqlite3.Connection):
         super().rollback()
 
     def __exit__(self, exc_type, exc_val, exc_tb):  # noqa: ANN001, ANN204
+        self._ctx_depth = max(0, self._ctx_depth - 1)
         try:
             return super().__exit__(exc_type, exc_val, exc_tb)
         finally:
-            self.close()
+            if self._ctx_depth == 0:
+                self.close()
 
     def _report(self, started: float) -> None:
         if not SLOW_TXN_MS:

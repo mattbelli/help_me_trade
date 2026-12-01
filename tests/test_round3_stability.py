@@ -212,6 +212,35 @@ def test_db_base_closes_connection_on_context_exit_and_sets_pragmas(
         assert verify_conn.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 1
 
 
+def test_db_base_reentrant_nested_context_closes_only_on_outermost_exit(
+    tmp_path: Path,
+) -> None:
+    """Nested `with connect(db) as conn: with conn:` (e.g. db/trades.py) must
+    stay open until the outermost `with` block exits, then close cleanly."""
+    db = tmp_path / "nested.db"
+    with db_base.connect(db) as conn:
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        with conn:
+            conn.execute("INSERT INTO t VALUES (1)")
+        # Still open inside outer `with` block after inner `with conn:` commits.
+        assert conn.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 1
+        # Inner rollback caught inside outer block must also leave outer healthy.
+        try:
+            with conn:
+                conn.execute("INSERT INTO t VALUES (2)")
+                raise ValueError("abort inner")
+        except ValueError:
+            pass
+        assert conn.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 1
+
+    # Closed once the outermost `with` block exits.
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        conn.execute("SELECT 1")
+
+    with db_base.connect(db) as verify_conn:
+        assert verify_conn.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 1
+
+
 def test_db_base_closes_connection_on_exception_and_rolls_back(
     tmp_path: Path,
 ) -> None:
