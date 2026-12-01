@@ -91,6 +91,16 @@ def _filled_qty_positive(filled_qty: object) -> bool:
         return False
 
 
+def _parse_decimal_qty(raw: object) -> Decimal | None:
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        val = Decimal(str(raw))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return val if val.is_finite() else None
+
+
 def _fill_report_outcome(status: str, filled_qty: object) -> str | None:
     """Map broker terminal status to fill_report contract outcome (None = no push)."""
     if status == "partially_filled":
@@ -472,11 +482,24 @@ async def reconcile_open_executions(
             getattr(order, "filled_qty", None),
             getattr(order, "time_in_force", None),
         )
-        if new_status is None or new_status == row.get("status"):
-            # Unchanged since last reconcile — don't re-write the row, re-record the
-            # managed fill, or re-broadcast a "fill" event. (partially_filled now stays
-            # in the reconcile pool until it reaches a terminal status, so without this
-            # guard a lingering partial would re-fire every tick.)
+        if new_status is None:
+            continue
+        if new_status == row.get("status"):
+            # Unchanged status since last reconcile. For partially_filled, still
+            # persist incremental share fills so filled_qty, avg_fill_price, and
+            # updated_at (read by stop_guard._partial_settled) stay current,
+            # without re-firing managed-position or fill-alert hooks.
+            if new_status == "partially_filled":
+                broker_filled = _parse_decimal_qty(getattr(order, "filled_qty", None))
+                stored_filled = _parse_decimal_qty(row.get("filled_qty")) or Decimal("0")
+                if broker_filled is not None and broker_filled > stored_filled:
+                    update_execution_status(
+                        execution_id,
+                        "partially_filled",
+                        avg_fill_price=order.filled_avg_price,
+                        filled_qty=order.filled_qty,
+                        db_path=db_path,
+                    )
             continue
 
         # Persist the broker's realized fill economics alongside the status (Decision

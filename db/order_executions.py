@@ -301,7 +301,10 @@ def sum_inflight_notional(
     ]
     params: list[Any] = []
     if symbol is not None:
-        clauses.append("symbol = ?")
+        # Options store the UNDERLYING in `symbol`; match on the contract when
+        # there is one so concentration lookup keys on OCC for options and
+        # ticker for equities (consistent with sum_inflight_sell_qty).
+        clauses.append("COALESCE(occ_symbol, symbol) = ?")
         params.append(symbol.strip().upper())
     if account_id is not None:
         clauses.append("account_id = ?")

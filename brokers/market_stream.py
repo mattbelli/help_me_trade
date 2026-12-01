@@ -529,7 +529,10 @@ class BaseMarketHub:
     def quote_snapshot(self, symbols: set[str] | list[str]) -> dict[str, dict[str, Any]]:
         normalized = {str(s).strip().upper() for s in symbols if str(s).strip()}
         return {
-            sym: _quote_payload(self._quotes[sym])
+            sym: {
+                **_quote_payload(self._quotes[sym]),
+                "price_ts_ms": self._last_print_ms.get(sym),
+            }
             for sym in normalized
             if sym in self._quotes
         }

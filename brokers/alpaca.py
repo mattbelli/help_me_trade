@@ -138,6 +138,15 @@ class AlpacaConflictError(AlpacaError):
     """Alpaca rejected the request due to a conflict (e.g. duplicate client_order_id)."""
 
 
+class AlpacaAmbiguousError(AlpacaError):
+    """Alpaca POST failed with a network error or 5xx — broker order state is unknown.
+
+    The broker may have accepted the order despite the failed response, so the
+    caller must keep the execution row pending (preserving its risk reservation)
+    until reconciliation confirms state via ``client_order_id``.
+    """
+
+
 # Alpaca's order list defaults to 50 rows and silently truncates (measured
 # 2026-08-02: `limit` is honoured, so the default is real). 500 is its maximum.
 _OPEN_ORDERS_LIMIT = 500
@@ -193,6 +202,12 @@ class AlpacaAdapter:
             configured_feed=self._configured_data_feed,
             get_data=probe,
         )
+
+    async def _adata_feed(self) -> str:
+        """Async wrapper around ``_data_feed`` so a cold ``auto`` SIP probe never blocks the event loop."""
+        if self._configured_data_feed in ("sip", "iex"):
+            return self._configured_data_feed
+        return await asyncio.to_thread(lambda: self._data_feed)
 
     @property
     def configured_data_feed(self) -> str:
@@ -311,6 +326,10 @@ class AlpacaAdapter:
             raise AlpacaConflictError(
                 f"POST {path} conflict (422): {response.text}"
             )
+        if 500 <= response.status_code < 600:
+            raise AlpacaAmbiguousError(
+                f"POST {path} failed ({response.status_code}): {response.text}"
+            )
         if response.status_code < 200 or response.status_code >= 300:
             raise AlpacaError(
                 f"POST {path} failed ({response.status_code}): {response.text}"
@@ -322,7 +341,7 @@ class AlpacaAdapter:
         try:
             response = await self._async_http().post(url, json=body)
         except httpx.RequestError as exc:
-            raise AlpacaError(f"Network error: {exc}") from exc
+            raise AlpacaAmbiguousError(f"Network error: {exc}") from exc
         return self._parse_post_response(response, path)
 
     async def _adelete(self, path: str) -> None:
@@ -513,9 +532,13 @@ class AlpacaAdapter:
                 raw={"id": order.id, "status": order.status, "recovered": True},
             )
         except AlpacaError as exc:
-            # Only retry without position_intent when Alpaca specifically rejects
-            # that field — never swallow unrelated 400s (bad qty, unknown symbol).
-            if req.position_intent is not None and "position_intent" in str(exc).lower():
+            # Only retry without position_intent when Alpaca deterministically rejects
+            # that field — never retry on ambiguous 5xx/network errors or unrelated 400s.
+            if (
+                not isinstance(exc, AlpacaAmbiguousError)
+                and req.position_intent is not None
+                and "position_intent" in str(exc).lower()
+            ):
                 body.pop("position_intent", None)
                 raw = await self._apost("/v2/orders", body=body)
             else:
@@ -862,12 +885,13 @@ class AlpacaAdapter:
         if not symbol:
             raise AlpacaError("Symbol is required")
 
+        feed = await self._adata_feed()
         bars = await self._aget_bars_with_feed(
             symbol,
             timeframe=timeframe,
             start=start,
             end=end,
-            feed=self._data_feed,
+            feed=feed,
         )
         if extended_hours and self._is_intraday_timeframe(timeframe):
             boats = await self._aget_bars_with_feed(
@@ -950,9 +974,10 @@ class AlpacaAdapter:
         symbol = symbol.strip().upper()
         if not symbol:
             raise AlpacaError("Symbol is required")
+        feed = await self._adata_feed()
         if not (extended_hours and self._is_intraday_timeframe(timeframe)):
             return await self._aget_latest_with_feed(
-                symbol, timeframe=timeframe, limit=limit, before=before, feed=self._data_feed
+                symbol, timeframe=timeframe, limit=limit, before=before, feed=feed
             )
 
         async def overnight_bars() -> tuple[list[StockBar], bool]:
@@ -969,7 +994,7 @@ class AlpacaAdapter:
 
         (sip, more_sip), (boats, more_boats) = await asyncio.gather(
             self._aget_latest_with_feed(
-                symbol, timeframe=timeframe, limit=limit, before=before, feed=self._data_feed
+                symbol, timeframe=timeframe, limit=limit, before=before, feed=feed
             ),
             overnight_bars(),
         )
@@ -1310,6 +1335,7 @@ class AlpacaAdapter:
         *,
         timeframe: str,
         days: int,
+        feed: str | None = None,
     ) -> tuple[list[str], dict[str, Any]]:
         cleaned: list[str] = []
         seen: set[str] = set()
@@ -1329,7 +1355,7 @@ class AlpacaAdapter:
             "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "end": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "limit": 10000,
-            "feed": self._data_feed,
+            "feed": feed if feed is not None else self._data_feed,
             "adjustment": "split",
         }
         return cleaned, params
@@ -1376,8 +1402,9 @@ class AlpacaAdapter:
         timeframe: str = "1Day",
         days: int = 12,
     ) -> dict[str, list[StockBar]]:
+        feed = await self._adata_feed()
         cleaned, params = self._batch_bar_params(
-            symbols, timeframe=timeframe, days=days
+            symbols, timeframe=timeframe, days=days, feed=feed
         )
         if not cleaned:
             return {}
@@ -1516,7 +1543,7 @@ class AlpacaAdapter:
         Returns {SYMBOL: {ext_last, ext_change_pct}}. Fail-soft: partial/empty on
         error, never raises — callers must not crash when Alpaca hiccups.
         """
-        resolved_feed = feed if feed is not None else self._data_feed
+        resolved_feed = feed if feed is not None else await self._adata_feed()
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in symbols:
@@ -1572,13 +1599,14 @@ class AlpacaAdapter:
         if not cleaned:
             return {}
 
+        feed = await self._adata_feed()
         out: dict[str, tuple[int, str]] = {}
         for start in range(0, len(cleaned), self._EXT_QUOTES_CHUNK):
             chunk = cleaned[start : start + self._EXT_QUOTES_CHUNK]
             try:
                 data = await self._aget_data(
                     "/v2/stocks/snapshots",
-                    params={"symbols": ",".join(chunk), "feed": self._data_feed},
+                    params={"symbols": ",".join(chunk), "feed": feed},
                 )
             except Exception:
                 logger.warning(

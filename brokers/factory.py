@@ -252,8 +252,11 @@ def get_broker_for_account(account_id: str) -> BrokerAdapter:
     connection_id = account.get("connection_id")
     if connection_id:
         connection = get_connection(str(connection_id))
-        if connection is not None:
-            return get_broker_for_connection(connection)
+        if connection is None:
+            raise BrokerError(
+                f"unknown connection {connection_id!r} for account {account_id!r}"
+            )
+        return get_broker_for_connection(connection)
 
     broker = str(account["broker"]).strip().lower()
     return get_broker(broker)

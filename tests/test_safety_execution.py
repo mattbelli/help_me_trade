@@ -776,7 +776,9 @@ async def test_breaker_fresh_et_date_new_baseline(
 
 
 @pytest.mark.asyncio
-async def test_breaker_error_path_proceeds(monkeypatch, tmp_path: Path) -> None:
+async def test_breaker_error_path_fails_closed_for_entries_allows_exits(
+    monkeypatch, tmp_path: Path
+) -> None:
     db = tmp_path / "err.db"
     _patch_risk_env(monkeypatch, db, max_daily_loss_usd=2500)
 
@@ -787,12 +789,22 @@ async def test_breaker_error_path_proceeds(monkeypatch, tmp_path: Path) -> None:
     notify_mock = AsyncMock(return_value={})
     monkeypatch.setattr("trading.risk_engine.notify", notify_mock)
 
-    result = await RiskEngine.validate(_intent(), db_path=db)
-    assert result.passed is True
-    assert "error:" in result.checks["daily_loss_breaker"]
-    assert "(not enforced)" in result.checks["daily_loss_breaker"]
-    warn = [c for c in notify_mock.call_args_list if c.kwargs.get("severity") == "warning"]
-    assert warn
+    entry = await RiskEngine.validate(_intent(), db_path=db)
+    assert entry.passed is False
+    assert entry.blocked_reason == "daily loss breaker unavailable"
+    assert "fail: breaker error" in entry.checks["daily_loss_breaker"]
+    critical = [
+        c for c in notify_mock.call_args_list if c.kwargs.get("severity") == "critical"
+    ]
+    assert critical
+
+    # Exits / reduce-only sells never enter the breaker branch and keep flowing.
+    sell = await RiskEngine.validate(
+        _intent(side="sell", qty=Decimal("5")),
+        db_path=db,
+    )
+    assert sell.passed is True
+    assert sell.checks["daily_loss_breaker"] == "pass: sell"
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,17 @@
  ],
  "cards": [
   {
+   "num": 355,
+   "id": "round-3-sqlite-stability-event-loop-offloads-exe",
+   "title": "Round 3: SQLite stability, event-loop offloads & execution/risk chokepoint fixes",
+   "lane": "done",
+   "type": "bug",
+   "priority": "p0",
+   "owner": "agy",
+   "updated_at": "2026-12-01",
+   "notes": "Closed SQLite connection leak, aligned 30s busy_timeout + synchronous=NORMAL, fixed ai_tables _INIT_DONE early-return lock convoy, offloaded blocking API/Alpaca calls, capped watchlist symbols at 200, and fixed 9 execution/risk/fill-tracker chokepoint defects."
+  },
+  {
    "num": 354,
    "id": "round-2-live-chart-candle-open-anchoring-mobile-",
    "title": "Round 2: Live chart candle open anchoring + mobile foreground resume (Web & Mobile)",
