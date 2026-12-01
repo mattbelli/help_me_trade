@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -37,6 +39,7 @@ from trading.models import OrderIntent, RiskCheckResult
 logger = logging.getLogger(__name__)
 
 _SNAPSHOT_MAX_AGE = timedelta(minutes=5)
+_QUOTE_MAX_AGE_MS = 60_000
 # Common stock, plus the two dotted instrument types the agent is authorised
 # to trade: share classes (BRK.B, MKC.V) and preferreds (ORCL.PRD, ETI.PR).
 # Alpaca's canonical form is the dotted one, so this is also the form that
@@ -101,6 +104,7 @@ class RiskEngine:
                 intent.side != "sell"
                 or is_option
                 or intent.stop_price is None
+                or not intent.stop_price.is_finite()
                 or intent.stop_price <= Decimal("0")
             ):
                 checks["order_shape"] = (
@@ -118,7 +122,21 @@ class RiskEngine:
                 checks=checks,
                 blocked_reason="stop_price on a non-stop order",
             )
-        if intent.time_in_force == "opg" and intent.qty != intent.qty.to_integral_value():
+        if intent.order_type == "limit" and not is_option:
+            if (
+                intent.limit_price is None
+                or not intent.limit_price.is_finite()
+                or intent.limit_price <= Decimal("0")
+            ):
+                checks["order_shape"] = "fail: limit_price must be finite and positive"
+                return RiskCheckResult(
+                    passed=False,
+                    checks=checks,
+                    blocked_reason="limit_price must be finite and positive",
+                )
+        if intent.time_in_force == "opg" and (
+            not intent.qty.is_finite() or intent.qty != intent.qty.to_integral_value()
+        ):
             # Alpaca fractional orders are market+day only — an opg fractional
             # would be rejected at the broker; fail it here with a clear reason.
             checks["order_shape"] = "fail: opg orders must be whole-share"
@@ -131,6 +149,7 @@ class RiskEngine:
             intent.order_type != "limit"
             or intent.time_in_force not in ("day", "gtc")
             or is_option
+            or not intent.qty.is_finite()
             or intent.qty != intent.qty.to_integral_value()
         ):
             # Alpaca extended-hours/overnight eligibility: whole-share equity
@@ -171,6 +190,16 @@ class RiskEngine:
                     passed=False,
                     checks=checks,
                     blocked_reason="options require a limit order with an explicit premium",
+                )
+            if (
+                not intent.limit_price.is_finite()
+                or intent.limit_price <= Decimal("0")
+            ):
+                checks["option_order_type"] = "fail: limit_price must be finite and positive"
+                return RiskCheckResult(
+                    passed=False,
+                    checks=checks,
+                    blocked_reason="limit_price must be finite and positive",
                 )
             checks["option_order_type"] = "pass"
 
@@ -279,7 +308,7 @@ class RiskEngine:
 
         # 4. Qty bounds
         qty = intent.qty
-        if qty <= Decimal("0") or qty > Decimal("10000"):
+        if not qty.is_finite() or qty <= Decimal("0") or qty > Decimal("10000"):
             checks["qty_bounds"] = "fail: qty out of bounds"
             return RiskCheckResult(
                 passed=False,
@@ -548,12 +577,16 @@ class RiskEngine:
             checks.setdefault("live_quote", "pass")
 
             if intent.order_type == "limit":
-                if intent.limit_price is None:
-                    checks["live_quote"] = "fail: limit order missing limit_price"
+                if (
+                    intent.limit_price is None
+                    or not intent.limit_price.is_finite()
+                    or intent.limit_price <= Decimal("0")
+                ):
+                    checks["live_quote"] = "fail: limit_price must be finite and positive"
                     return RiskCheckResult(
                         passed=False,
                         checks=checks,
-                        blocked_reason="no live quote",
+                        blocked_reason="limit_price must be finite and positive",
                     )
                 spend_price = intent.limit_price
                 risk_price = max(intent.limit_price, market_price)
@@ -695,22 +728,31 @@ class RiskEngine:
                     )
                 checks["daily_loss_breaker"] = "pass"
             except Exception as exc:
-                # Fail-open on breaker DB errors — other caps still bound the order.
-                # Fail-closed here would halt ALL trading on a transient DB glitch.
+                # Fail-closed (deny-by-default) on breaker DB errors: block NEW
+                # exposure-increasing entries while the breaker is unreadable.
+                # Exits/closes never enter this branch (exposure_increasing is
+                # False), so open positions can still be closed during a DB outage.
                 logger.exception("daily loss breaker gate error")
-                checks["daily_loss_breaker"] = f"error: {exc} (not enforced)"
+                checks["daily_loss_breaker"] = f"fail: breaker error ({exc})"
                 try:
                     await notify(
                         kind="risk_breaker",
                         title="Daily loss breaker error",
-                        body=f"Breaker not enforced: {exc}",
-                        severity="warning",
+                        body=f"New entries blocked — breaker unavailable: {exc}",
+                        severity="critical",
                         account_id=intent.account_id,
                         push=True,
                         db_path=db_path,
                     )
                 except Exception:
                     logger.exception("daily loss breaker error-path notify failed")
+                return RiskCheckResult(
+                    passed=False,
+                    checks=checks,
+                    blocked_reason="daily loss breaker unavailable",
+                    is_short_open=is_short_open,
+                    risk_notional=risk_notional,
+                )
         else:
             checks["daily_loss_breaker"] = "pass: sell" if intent.side == "sell" else "pass: buy-to-cover"
 
@@ -876,6 +918,19 @@ class RiskEngine:
             checks["open_orders_cap"] = "exempt: protective stop"
             checks["daily_orders"] = "exempt: protective stop"
             checks["daily_orders_account"] = "exempt: protective stop"
+        elif not exposure_increasing:
+            # Reduce-only exits (sell-to-close and buy-to-cover) decrease risk —
+            # never let order-count throttles trap an open position (matching
+            # entries_halted, daily_loss_breaker, buying_power, order_value_cap,
+            # and concentration above).
+            exempt_label = (
+                "exempt: reduce-only sell"
+                if intent.side == "sell"
+                else "exempt: buy-to-cover"
+            )
+            checks["open_orders_cap"] = exempt_label
+            checks["daily_orders"] = exempt_label
+            checks["daily_orders_account"] = exempt_label
         else:
             # 9. Open-orders cap
             max_open_orders = int(cfg["max_open_orders"])
@@ -929,6 +984,7 @@ class RiskEngine:
             checks=checks,
             blocked_reason=None,
             is_short_open=is_short_open,
+            is_buy_to_cover=is_buy_to_cover,
             risk_notional=risk_notional,
         )
 
@@ -1030,14 +1086,37 @@ async def _offhours_reference_price(symbol: str) -> Decimal | None:
         return None
 
 
+def _positive_finite_float(raw: object) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val > 0 else None
+
+
 async def _live_market_price(symbol: str) -> Decimal | None:
     quotes = market_hub.quote_snapshot({symbol})
     quote = quotes.get(symbol)
     price_raw = quote.get("price") if quote else None
-    if price_raw is None or float(price_raw) <= 0:
-        # Hub miss (symbol not currently streamed) — fall back to a REST quote so the
+    if quote and "price_ts_ms" in quote:
+        ts_raw = quote["price_ts_ms"]
+        if ts_raw is None:
+            price_raw = None
+        else:
+            try:
+                ts_ms = float(ts_raw)
+            except (TypeError, ValueError):
+                ts_ms = float("nan")
+            if not math.isfinite(ts_ms) or (time.time() * 1000 - ts_ms) > _QUOTE_MAX_AGE_MS:
+                price_raw = None
+    price_val = _positive_finite_float(price_raw)
+    if price_val is None:
+        # Hub miss or stale hub quote — fall back to a REST quote so the
         # agent proposes without a browser open. Fail-soft (returns None on error).
         price_raw = await _rest_quote_price(symbol)
-    if price_raw is None or float(price_raw) <= 0:
+        price_val = _positive_finite_float(price_raw)
+    if price_val is None:
         return None
-    return Decimal(str(price_raw))
+    return Decimal(str(price_val))

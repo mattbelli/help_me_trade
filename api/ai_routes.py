@@ -457,16 +457,20 @@ async def api_chat_stream(body: dict = Body(...)):
             )
         finally:
             if user_text and run.assistant_text:
-                finalize_chat_turn(
-                    messages=messages,
-                    user_text=user_text,
-                    assistant_text=run.assistant_text,
-                    session_id=session_id,
-                    mode=mode,
-                    model=chat_model,
-                    run=run,
-                    extract=should_learn_from_turn(mode=mode),
-                )
+                try:
+                    await asyncio.to_thread(
+                        finalize_chat_turn,
+                        messages=messages,
+                        user_text=user_text,
+                        assistant_text=run.assistant_text,
+                        session_id=session_id,
+                        mode=mode,
+                        model=chat_model,
+                        run=run,
+                        extract=should_learn_from_turn(mode=mode),
+                    )
+                except Exception:
+                    logger.exception("mobile chat finalize_chat_turn failed")
 
     return StreamingResponse(
         gen(),
@@ -561,17 +565,21 @@ async def api_chat(request: Request, body: dict = Body(...)):
             logging.getLogger(__name__).exception("web chat stream failed")
         finally:
             if user_text and (run.assistant_text or run.assistant_message):
-                finalize_chat_turn(
-                    messages=messages,
-                    user_text=user_text,
-                    assistant_text=run.assistant_text,
-                    session_id=session_id,
-                    mode=mode,
-                    model=chat_model,
-                    run=run,
-                    assistant_message=run.assistant_message,
-                    extract=should_learn_from_turn(mode=mode),
-                )
+                try:
+                    await asyncio.to_thread(
+                        finalize_chat_turn,
+                        messages=messages,
+                        user_text=user_text,
+                        assistant_text=run.assistant_text,
+                        session_id=session_id,
+                        mode=mode,
+                        model=chat_model,
+                        run=run,
+                        assistant_message=run.assistant_message,
+                        extract=should_learn_from_turn(mode=mode),
+                    )
+                except Exception:
+                    logger.exception("web chat finalize_chat_turn failed")
 
     return StreamingResponse(
         event_generator(),
@@ -787,6 +795,11 @@ def api_memory_extract(body: dict = Body(...)):
     Called by the Next.js chat client after a saved-mode turn so the UI can show
     a "Learned: …" chip. Single extraction path for the OpenAI-compatible route.
     """
+    if body.get("mode") is not None and not should_learn_from_turn(
+        mode=str(body.get("mode"))
+    ):
+        return {"memories": []}
+
     messages = body.get("messages")
     assistant_text = str(
         body.get("assistantText") or body.get("assistant_text") or ""

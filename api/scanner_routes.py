@@ -257,6 +257,43 @@ def _compute_rvol_from_total_volume(
     return round(total_volume / expected, 2)
 
 
+def _score_rvol_profiles(
+    symbols: list[str],
+    all_quotes: dict[str, dict],
+    bucket: int,
+    min_rvol: float,
+) -> list[dict]:
+    """Load cached volume profiles from disk and score RVOL (runs in a worker thread)."""
+    from signals.volume_profile import load_profile as _load_profile
+
+    results: list[dict] = []
+    for sym in symbols:
+        q = all_quotes.get(sym)
+        if q is None:
+            continue
+        total_volume = q.get("total_volume")
+        if total_volume is None or total_volume <= 0:
+            continue
+        # load_profile respects max_age_days=7 staleness guard.
+        profile = _load_profile(sym)
+        if profile is None:
+            continue
+        rvol_val = _compute_rvol_from_total_volume(profile, float(total_volume), bucket)
+        if rvol_val is None or rvol_val < min_rvol:
+            continue
+        price = q.get("regular_last") or q.get("ext_last")
+        results.append(
+            {
+                "symbol": sym,
+                "rvol": rvol_val,
+                "total_volume": int(total_volume),
+                "price": round(price, 4) if price is not None else None,
+            }
+        )
+    results.sort(key=lambda r: r["rvol"], reverse=True)
+    return results
+
+
 @router.get("/api/scanner/rvol")
 async def api_scanner_rvol(min_rvol: float = 1.5, limit: int = 50):
     """Market-wide unusual-volume scanner powered by precomputed volume profiles.
@@ -316,7 +353,7 @@ async def api_scanner_rvol(min_rvol: float = 1.5, limit: int = 50):
 
     # Gather all symbols that have a cached volume profile.
     try:
-        profile_files = list(profile_dir().glob("*.json"))
+        profile_files = await asyncio.to_thread(lambda: list(profile_dir().glob("*.json")))
     except OSError as exc:
         return JSONResponse(
             {"error": f"Cannot read volume profile directory: {exc}"},
@@ -351,35 +388,10 @@ async def api_scanner_rvol(min_rvol: float = 1.5, limit: int = 50):
     for chunk_dict in chunk_results:
         all_quotes.update(chunk_dict)
 
-    # Compute RVOL for each symbol; keep those meeting the threshold.
-    results: list[dict] = []
-    for sym in symbols:
-        q = all_quotes.get(sym)
-        if q is None:
-            continue
-        total_volume = q.get("total_volume")
-        if total_volume is None or total_volume <= 0:
-            continue
-        # load_profile respects max_age_days=7 staleness guard.
-        from signals.volume_profile import load_profile as _load_profile
-
-        profile = _load_profile(sym)
-        if profile is None:
-            continue
-        rvol_val = _compute_rvol_from_total_volume(profile, float(total_volume), bucket)
-        if rvol_val is None or rvol_val < min_rvol:
-            continue
-        price = q.get("regular_last") or q.get("ext_last")
-        results.append(
-            {
-                "symbol": sym,
-                "rvol": rvol_val,
-                "total_volume": int(total_volume),
-                "price": round(price, 4) if price is not None else None,
-            }
-        )
-
-    results.sort(key=lambda r: r["rvol"], reverse=True)
+    # Compute RVOL for each symbol off the event loop; keep those meeting the threshold.
+    results = await asyncio.to_thread(
+        _score_rvol_profiles, symbols, all_quotes, bucket, min_rvol
+    )
     results = results[:limit]
 
     return {

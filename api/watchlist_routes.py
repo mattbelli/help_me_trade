@@ -314,16 +314,37 @@ async def api_watchlist_aggregate(list_id: str = "", days: int = 90):
     }
 
 
+_MAX_MARKET_SYMBOLS = 200
+
+
+def _find_missing_profile_symbols(symbol_list: list[str]) -> list[str]:
+    """Return non-index symbols that have no fresh cached volume profile (worker thread)."""
+    missing: list[str] = []
+    for sym in symbol_list:
+        if classify_symbol(sym) == "index":
+            continue
+        if load_profile(sym) is None:
+            missing.append(sym)
+    return missing
+
+
 @router.get("/api/watchlist/market")
 async def api_watchlist_market(symbols: str = ""):
+    raw_symbols = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    if not raw_symbols:
+        raw_symbols = get_watchlist()
+    symbol_list = list(dict.fromkeys(raw_symbols))
+    if len(symbol_list) > _MAX_MARKET_SYMBOLS:
+        return JSONResponse(
+            {"error": f"too many symbols (max {_MAX_MARKET_SYMBOLS})"},
+            status_code=400,
+        )
+
     try:
         provider = get_market_data_provider()
     except BrokerError as exc:
         return JSONResponse({"error": str(exc)}, status_code=502)
 
-    symbol_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
-    if not symbol_list:
-        symbol_list = get_watchlist()
     if not symbol_list:
         return {"quotes": {}}
 
@@ -333,12 +354,10 @@ async def api_watchlist_market(symbols: str = ""):
     # Cash indices are skipped: their vendor candles carry no volume (Schwab reports
     # 0 for $SPX), so a profile can never form and the cooldown would just re-ask
     # Schwab every 10 minutes forever.
-    for sym in symbol_list:
-        if classify_symbol(sym) == "index":
-            continue
-        if load_profile(sym) is None:
-            session_type = "globex" if sym.startswith("/") else "rth"
-            _schedule_profile_build(provider, sym, session=session_type)
+    missing_profiles = await asyncio.to_thread(_find_missing_profile_symbols, symbol_list)
+    for sym in missing_profiles:
+        session_type = "globex" if sym.startswith("/") else "rth"
+        _schedule_profile_build(provider, sym, session=session_type)
 
     try:
         bars_by_symbol = await _wl_cached_bars_batch(provider, symbol_list, days=12)

@@ -141,67 +141,66 @@ def init_ai_tables(db_path: Path = DEFAULT_DB_PATH) -> None:
         fts_exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'"
         ).fetchone()
-        if fts_exists:
-            return
-        conn.executescript(
-            """
-            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-                content, quote, symbols,
-                content='memories', content_rowid='id'
-            );
+        if not fts_exists:
+            conn.executescript(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                    content, quote, symbols,
+                    content='memories', content_rowid='id'
+                );
 
-            CREATE TRIGGER IF NOT EXISTS memories_fts_insert AFTER INSERT ON memories BEGIN
-                INSERT INTO memories_fts(rowid, content, quote, symbols)
-                VALUES (
-                    new.id,
-                    new.content,
-                    new.quote,
-                    COALESCE(new.symbols, '[]')
-                );
-            END;
+                CREATE TRIGGER IF NOT EXISTS memories_fts_insert AFTER INSERT ON memories BEGIN
+                    INSERT INTO memories_fts(rowid, content, quote, symbols)
+                    VALUES (
+                        new.id,
+                        new.content,
+                        new.quote,
+                        COALESCE(new.symbols, '[]')
+                    );
+                END;
 
-            CREATE TRIGGER IF NOT EXISTS memories_fts_update AFTER UPDATE ON memories BEGIN
-                INSERT INTO memories_fts(
-                    memories_fts, rowid, content, quote, symbols
-                )
-                VALUES (
-                    'delete',
-                    old.id,
-                    old.content,
-                    old.quote,
-                    COALESCE(old.symbols, '[]')
-                );
-                INSERT INTO memories_fts(rowid, content, quote, symbols)
-                VALUES (
-                    new.id,
-                    new.content,
-                    new.quote,
-                    COALESCE(new.symbols, '[]')
-                );
-            END;
+                CREATE TRIGGER IF NOT EXISTS memories_fts_update AFTER UPDATE ON memories BEGIN
+                    INSERT INTO memories_fts(
+                        memories_fts, rowid, content, quote, symbols
+                    )
+                    VALUES (
+                        'delete',
+                        old.id,
+                        old.content,
+                        old.quote,
+                        COALESCE(old.symbols, '[]')
+                    );
+                    INSERT INTO memories_fts(rowid, content, quote, symbols)
+                    VALUES (
+                        new.id,
+                        new.content,
+                        new.quote,
+                        COALESCE(new.symbols, '[]')
+                    );
+                END;
 
-            CREATE TRIGGER IF NOT EXISTS memories_fts_delete AFTER DELETE ON memories BEGIN
-                INSERT INTO memories_fts(
-                    memories_fts, rowid, content, quote, symbols
-                )
-                VALUES (
-                    'delete',
-                    old.id,
-                    old.content,
-                    old.quote,
-                    COALESCE(old.symbols, '[]')
-                );
-            END;
-            """
-        )
-        # One-time index build for pre-existing rows. NOTE: a manual
-        # "WHERE NOT EXISTS (... WHERE f.rowid = m.id)" backfill is a silent
-        # no-op on an external-content FTS5 table (rowid lookups proxy to the
-        # content table), which leaves the index empty and makes the delete/
-        # update triggers corrupt the index ("database disk image is
-        # malformed"). FTS5's own rebuild is correct and idempotent; the
-        # triggers keep it in sync from here on.
-        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+                CREATE TRIGGER IF NOT EXISTS memories_fts_delete AFTER DELETE ON memories BEGIN
+                    INSERT INTO memories_fts(
+                        memories_fts, rowid, content, quote, symbols
+                    )
+                    VALUES (
+                        'delete',
+                        old.id,
+                        old.content,
+                        old.quote,
+                        COALESCE(old.symbols, '[]')
+                    );
+                END;
+                """
+            )
+            # One-time index build for pre-existing rows. NOTE: a manual
+            # "WHERE NOT EXISTS (... WHERE f.rowid = m.id)" backfill is a silent
+            # no-op on an external-content FTS5 table (rowid lookups proxy to the
+            # content table), which leaves the index empty and makes the delete/
+            # update triggers corrupt the index ("database disk image is
+            # malformed"). FTS5's own rebuild is correct and idempotent; the
+            # triggers keep it in sync from here on.
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
     # Only after full success — a failed init must retry on the next call.
     _INIT_DONE.add(key)
 

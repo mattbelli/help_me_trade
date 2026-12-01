@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from brokers.alpaca import AlpacaError
+from brokers.alpaca import AlpacaAmbiguousError, AlpacaError
 from brokers.base import PlaceOrderRequest
 from brokers.factory import get_broker, get_broker_for_account
 from config.settings import is_kill_switch_active, trading_config
@@ -27,6 +27,7 @@ from db.order_executions import (
 from db.paper_orders import set_book_entry_stop_price
 from db.sqlite import get_latest_snapshot, save_snapshot
 from signals.notify import notify
+from trading import risk_engine as _risk_engine
 from trading.models import (
     ExecutionResult,
     OrderIntent,
@@ -1136,29 +1137,49 @@ class ExecutionService:
                     intent, db_path=db_path, exclude_execution_id=execution_id
                 )
                 if not risk.passed and _release_is_warranted(intent, risk, mode):
-                    # Blocked only by our own resting protective stops. Take them
-                    # down inside the lock — no other submit may see the window
-                    # where the position is uncommitted — then re-poll the broker
-                    # and ask the RiskEngine again against what is actually there.
-                    release_adapter = _adapter_for(intent)
-                    await _release_protective_stops(
-                        intent,
-                        release_adapter,
-                        released,
-                        exit_execution_id=execution_id,
-                        db_path=db_path,
-                    )
-                    if released and await _refresh_snapshot(
-                        release_adapter,
-                        intent,
-                        db_path=db_path,
-                        gone_order_ids=_gone_ids(released),
+                    # RiskEngine evaluates sell_position before live_quote. Verify a
+                    # usable price exists before cancelling resting protective stops,
+                    # otherwise an off-hours or quote-outage sell tears down live
+                    # protection only to fail revalidation immediately on no live quote.
+                    sym_upper = intent.symbol.strip().upper()
+                    precheck_price = await _risk_engine._live_market_price(sym_upper)
+                    if precheck_price is None and (
+                        intent.time_in_force == "opg"
+                        or (intent.book_entry and not _risk_engine.is_market_open())
                     ):
-                        risk = await RiskEngine.validate(
+                        precheck_price = await _risk_engine._offhours_reference_price(
+                            sym_upper
+                        )
+                    if precheck_price is None:
+                        risk = RiskCheckResult(
+                            passed=False,
+                            checks={**risk.checks, "live_quote": "fail: no live quote"},
+                            blocked_reason="no live quote",
+                        )
+                    else:
+                        # Blocked only by our own resting protective stops. Take them
+                        # down inside the lock — no other submit may see the window
+                        # where the position is uncommitted — then re-poll the broker
+                        # and ask the RiskEngine again against what is actually there.
+                        release_adapter = _adapter_for(intent)
+                        await _release_protective_stops(
+                            intent,
+                            release_adapter,
+                            released,
+                            exit_execution_id=execution_id,
+                            db_path=db_path,
+                        )
+                        if released and await _refresh_snapshot(
+                            release_adapter,
                             intent,
                             db_path=db_path,
-                            exclude_execution_id=execution_id,
-                        )
+                            gone_order_ids=_gone_ids(released),
+                        ):
+                            risk = await RiskEngine.validate(
+                                intent,
+                                db_path=db_path,
+                                exclude_execution_id=execution_id,
+                            )
                 if not risk.passed:
                     reason = risk.blocked_reason or "risk check failed"
                     update_execution_status(
@@ -1255,7 +1276,9 @@ class ExecutionService:
                         "sell_to_open" if risk.is_short_open else "sell_to_close"
                     )
                 else:
-                    position_intent = "buy_to_open"
+                    position_intent = (
+                        "buy_to_cover" if risk.is_buy_to_cover else "buy_to_open"
+                    )
                 req = PlaceOrderRequest(
                     client_order_id=execution_id,
                     symbol=intent.occ_symbol or intent.symbol,
@@ -1279,11 +1302,29 @@ class ExecutionService:
                 try:
                     place_attempted = True
                     resp = await adapter.aplace_order(req)
+                except AlpacaAmbiguousError as exc:
+                    # Network error or 5xx: broker may have accepted the order.
+                    # Keep the row `pending` (preserving notional/share
+                    # reservations and existing risk.checks) so
+                    # fill_tracker.reconcile_pending_executions resolves it via
+                    # aget_order_by_client_id(execution_id).
+                    update_execution_status(
+                        execution_id,
+                        "pending",
+                        risk_checks_json={
+                            **risk.checks,
+                            "broker_ambiguous_error": str(exc),
+                        },
+                        db_path=db_path,
+                    )
+                    raise RiskRejectedError(
+                        f"broker submission ambiguous (reconciling): {exc}"
+                    ) from exc
                 except AlpacaError as exc:
                     update_execution_status(
                         execution_id,
                         "rejected",
-                        risk_checks_json={"broker_error": str(exc)},
+                        risk_checks_json={**risk.checks, "broker_error": str(exc)},
                         db_path=db_path,
                     )
                     raise RiskRejectedError(str(exc)) from exc

@@ -127,7 +127,7 @@ def _exit_in_flight(
     # 1) Status check — promptly clears once the order/proposal resolves.
     if kind == "auto" and ref:
         ex = get_execution(ref, db_path=db_path)
-        if ex and ex.get("status") in {"pending", "submitted"}:
+        if ex and ex.get("status") in {"pending", "submitted", "partially_filled"}:
             return True
     if kind == "propose" and ref:
         pr = get_proposal(ref, db_path=db_path)

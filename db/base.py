@@ -17,7 +17,7 @@ DEFAULT_DB_PATH = Path(
     os.environ.get("TRADING_DB_PATH", str(ROOT / "data" / "trading.db"))
 )
 
-BUSY_TIMEOUT_MS = 5000
+BUSY_TIMEOUT_MS = 30000
 
 # Write transactions holding the lock longer than this are logged with the
 # caller's stack. WAL allows exactly ONE writer: a single slow transaction
@@ -67,6 +67,12 @@ class _TimedConnection(sqlite3.Connection):
         self._txn_started = None
         super().rollback()
 
+    def __exit__(self, exc_type, exc_val, exc_tb):  # noqa: ANN001, ANN204
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
     def _report(self, started: float) -> None:
         if not SLOW_TXN_MS:
             return
@@ -93,6 +99,7 @@ def connect(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30.0, factory=_TimedConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
     return conn
 

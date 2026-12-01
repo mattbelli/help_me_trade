@@ -67,6 +67,9 @@ class RiskCheckResult:
     # short (only reachable when short selling is enabled + paper/dry_run). The
     # chokepoint uses this to send position_intent="sell_to_open" to the broker.
     is_short_open: bool = False
+    # True when a passing BUY closes/reduces a held short position. The
+    # chokepoint uses this to send position_intent="buy_to_cover" to the broker.
+    is_buy_to_cover: bool = False
     # Pre-trade notional used for exposure caps (qty × risk_price × multiplier).
     risk_notional: Decimal | None = None
     # Shares of a held long already committed to open sell orders, set ONLY when
