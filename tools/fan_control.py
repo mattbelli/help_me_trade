@@ -105,20 +105,36 @@ def duty_for(temp: float, current_duty: int) -> int:
     return max(FLOOR_DUTY, min(100, target))
 
 
+_status_warned = False
+
+
 def read_status(dev) -> dict:
+    """Parse the 0x75 0x02 fan report ourselves, at liquidctl's H1V2 offsets.
+
+    liquidctl 1.15's get_status() also decodes a per-fan control-mode byte and
+    raises IndexError on any value outside [None, DC, PWM]. After the
+    2026-09-14 reboot the controller started reporting one, which crash-looped
+    this daemon (fans stuck at the 80% failsafe) for 15 days. We never use the
+    mode, so skip it — and telemetry failing must never stop the control loop.
+    """
+    global _status_warned
     out = {}
-    for key, value, _unit in dev.get_status():
-        k = key.lower()
-        if "fan 1 duty" in k:
-            out["fan1_duty"] = value
-        elif "fan 2 duty" in k:
-            out["fan2_duty"] = value
-        elif "fan 1 speed" in k:
-            out["fan1_rpm"] = value
-        elif "fan 2 speed" in k:
-            out["fan2_rpm"] = value
-        elif "pump speed" in k:
-            out["pump_rpm"] = value
+
+    def parse(msg):
+        out["fan1_rpm"] = msg[24] << 8 | msg[23]
+        out["fan1_duty"] = msg[25]
+        out["fan2_rpm"] = msg[29] << 8 | msg[28]
+        out["fan2_duty"] = msg[30]
+        out["pump_rpm"] = msg[18] << 8 | msg[17]
+
+    try:
+        dev.device.clear_enqueued_reports()
+        dev._read_until({b"\x75\x02": parse})
+    except Exception as exc:  # noqa: BLE001 - telemetry is optional, control is not
+        if not _status_warned:
+            log.warning("fan status unreadable (%s); controlling blind", exc)
+            _status_warned = True
+        return {}
     return out
 
 
@@ -170,11 +186,11 @@ def main() -> int:
                 cur2 = applied["fan2"] or int(st.get("fan2_duty") or FLOOR_DUTY)
                 want2 = duty_for(smooth, cur2)
 
-                # fan1 exhausts the GPU chamber; hold it at the floor until the
-                # GPU is actually doing work, then follow the same curve.
-                gpu = _gpu_temp()
+                # fan1 exhausts the GPU chamber, but the V100s live in a separate
+                # box with their own case, PSU and fans, so nothing in this case
+                # tracks them: fan1 follows the same smoothed CPU curve as fan2.
                 cur1 = applied["fan1"] or int(st.get("fan1_duty") or FLOOR_DUTY)
-                want1 = duty_for(gpu, cur1) if gpu is not None else FLOOR_DUTY
+                want1 = duty_for(smooth, cur1)
 
                 for ch, want, cur in (("fan2", want2, cur2), ("fan1", want1, cur1)):
                     if want != cur or applied[ch] is None:
@@ -198,7 +214,7 @@ def main() -> int:
                     "tctl_smooth_c": round(smooth, 1),
                     "tccd1_c": _fmt(_millideg(K10, "temp3_input")),
                     "nvme_c": _fmt(_millideg(NVME, "temp1_input")),
-                    "gpu_c": _fmt(gpu),
+                    "gpu_c": "",  # column kept so existing CSVs stay aligned; no GPU in this case
                     "load1": open("/proc/loadavg").read().split()[0],
                     **st,
                 })
@@ -218,19 +234,6 @@ def main() -> int:
 
 def _fmt(v):
     return "" if v is None else round(v, 1)
-
-
-def _gpu_temp() -> float | None:
-    try:
-        import subprocess
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=temperature.gpu",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5,
-        )
-        return float(out.stdout.strip().splitlines()[0])
-    except Exception:  # noqa: BLE001 - GPU telemetry is optional
-        return None
 
 
 if __name__ == "__main__":

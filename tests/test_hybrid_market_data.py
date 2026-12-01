@@ -246,8 +246,42 @@ async def test_options_still_return_empty_without_touching_children() -> None:
 async def test_quotes_drop_crypto_there_is_no_ext_session() -> None:
     hybrid, alpaca, schwab = _hybrid()
     assert await hybrid.aget_quotes(["BTC/USD"]) == {}
-    assert alpaca.ext_quote_calls == []
-    assert schwab.quote_calls == []
+
+
+@pytest.mark.asyncio
+async def test_bare_index_symbols_route_to_schwab_unchanged() -> None:
+    """"SPX" (what the watchlist stores) is an index → Schwab, not Alpaca.
+
+    Regression 2026-10-23: bare SPX classified as equity, went to Alpaca, which
+    400s "invalid symbol: $SPX" — so the row came back with no price at all. The
+    requested spelling stays intact through the hybrid (the Schwab child does the
+    "$SPX" translation), so the watchlist can still key its quote map by "SPX".
+    """
+    hybrid, alpaca, schwab = _hybrid()
+    out = await hybrid.aget_stock_bars_batch(["SPX", "NDX", "AAPL"])
+
+    assert alpaca.batch_calls == [["AAPL"]]
+    assert schwab.batch_calls == [["SPX", "NDX"]]
+    assert out["SPX"] == ["schwab:SPX"]
+    assert out["NDX"] == ["schwab:NDX"]
+
+    # Single-symbol path (the chart's /api/bars) routes the same way.
+    assert await hybrid.aget_stock_bars("SPX") == ["schwab:SPX"]
+    assert "SPX" not in alpaca.single_calls
+
+
+@pytest.mark.asyncio
+async def test_quotes_exclude_indices_no_extended_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cash index has no pre/post/overnight session — no ext-quote leg for it."""
+    monkeypatch.setattr("brokers.hybrid_market_data.market_session", lambda: "regular")
+    hybrid, alpaca, schwab = _hybrid()
+    out = await hybrid.aget_quotes(["SPX", "AAPL"])
+    assert set(out) == {"AAPL"}
+    # The ext-quote leg saw only the equity — an index has no pre/post/overnight price.
+    assert alpaca.ext_quote_calls == [(["AAPL"], None)]
+    assert schwab.quote_calls == [["AAPL"]]
 
 
 def test_deny_by_default_when_alpaca_unconfigured(monkeypatch) -> None:

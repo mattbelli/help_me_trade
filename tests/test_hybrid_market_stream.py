@@ -83,6 +83,17 @@ async def test_crypto_streams_on_its_own_child_options_still_dropped(
 
 
 @pytest.mark.asyncio
+async def test_dollar_index_streams_on_schwab_bare_alias_polls(
+    hub: HybridMarketStreamHub,
+) -> None:
+    # "$SPX" (the chart's spelling) feeds the live index candles off Schwab level-one;
+    # bare "SPX" (the watchlist's) prices off the REST poll and reaches no child.
+    await hub.ensure_symbols({"$SPX", "SPX", "AAPL"})
+    assert hub._schwab._subscribed == {"$SPX"}
+    assert hub._alpaca._subscribed == {"AAPL"}
+
+
+@pytest.mark.asyncio
 async def test_crypto_unsubscribe_flows_to_the_crypto_child(
     hub: HybridMarketStreamHub,
 ) -> None:

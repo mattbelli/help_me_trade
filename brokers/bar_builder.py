@@ -132,13 +132,23 @@ class MinuteBarBuilder:
     # -- inputs ---------------------------------------------------------------
 
     def on_print(
-        self, symbol: str, price: float, size: float, ts_ms: int
+        self, symbol: str, price: float, size: float, ts_ms: int, *, priced: bool = True
     ) -> tuple[Bar | None, Bar | None]:
         """Fold one print in. Returns ``(forming, completed)``: the forming bar
         after this print (None when the print was for an already-completed
         minute), and the minute this print closed out (None unless it rolled).
         A late print for a kept completed minute updates that minute's h/l/c/v
-        and is returned as ``completed`` so callers can re-broadcast it."""
+        and is returned as ``completed`` so callers can re-broadcast it.
+
+        ``priced=False`` (odd lots, non-last-sale conditions) adds volume only —
+        the SIP/vendor bar rule: every print counts toward volume, but only
+        last-sale-eligible round lots set open/high/low/close. Such a print
+        never opens a bar; the vendor minute fills that volume in."""
+        if not priced:
+            cur = self._forming.get(symbol)
+            if cur is not None and not cur.final and bucket_ms(ts_ms) == cur.time:
+                cur.volume += size
+            return None, None
         if not (price > 0):
             return None, None
         bucket = bucket_ms(ts_ms)

@@ -42,7 +42,10 @@ const RESULT_COPY: Record<string, { ok: boolean; message: string }> = {
   hash_mismatch: { ok: false, message: 'Proposal changed since you saw it. Pull to refresh and review again.' },
   expired: { ok: false, message: 'This proposal expired before it could execute.' },
   already_decided: { ok: false, message: 'This proposal was already decided.' },
-  blocked: { ok: false, message: 'Blocked by the risk engine.' },
+  // `blocked` is NOT always a risk-engine refusal: the chokepoint wraps broker
+  // submission errors (e.g. Alpaca's wash-trade 403) in the same status, so the
+  // copy must not claim a cause the server did not name. The reason is appended.
+  blocked: { ok: false, message: 'Blocked — the order was not sent.' },
   failed: { ok: false, message: 'The broker rejected the order.' },
   not_found: { ok: false, message: 'Proposal no longer exists.' },
 };
@@ -110,8 +113,8 @@ export function ProposalCard({
   proposal: PendingProposal;
   /**
    * Fired once the proposal reaches a terminal verdict. The parent persists this
-   * so the honest result (e.g. "Blocked by the risk engine") survives the
-   * pending-list refetch that would otherwise unmount the card instantly.
+   * so the honest result (e.g. "Blocked — the order was not sent.") survives
+   * the pending-list refetch that would otherwise unmount the card instantly.
    */
   onResolved?: (id: string, res: ProposalResolution) => void;
 }) {

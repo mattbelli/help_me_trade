@@ -950,17 +950,24 @@ class AlpacaAdapter:
             return await self._aget_latest_with_feed(
                 symbol, timeframe=timeframe, limit=limit, before=before, feed=self._data_feed
             )
+
+        async def overnight_bars() -> tuple[list[StockBar], bool]:
+            # Overnight is supplemental: a denied feed must not discard valid
+            # SIP candles (including pre/post-market), on initial load or backfill.
+            try:
+                return await self._aget_latest_with_feed(
+                    symbol, timeframe=timeframe, limit=limit, before=before,
+                    feed=_OVERNIGHT_BARS_FEED,
+                )
+            except BrokerError as exc:
+                logger.warning("Alpaca overnight bars unavailable for %s: %s", symbol, exc)
+                return [], False
+
         (sip, more_sip), (boats, more_boats) = await asyncio.gather(
             self._aget_latest_with_feed(
                 symbol, timeframe=timeframe, limit=limit, before=before, feed=self._data_feed
             ),
-            self._aget_latest_with_feed(
-                symbol,
-                timeframe=timeframe,
-                limit=limit,
-                before=before,
-                feed=_OVERNIGHT_BARS_FEED,
-            ),
+            overnight_bars(),
         )
         if not boats:
             return sip, more_sip

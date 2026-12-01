@@ -456,7 +456,10 @@ class BaseMarketHub:
 
     async def _do_broadcast_quote(self, symbol: str) -> None:
         state = self._quotes.get(symbol)
-        if not state:
+        # A never-priced row (created by the ext poll: bare "SPX", which is REST-only)
+        # holds the QuoteState default 0.0. Sent as a frame, clients read that as a
+        # real 0 and overwrite the REST row: SPX flipped to 0% on every poll (11-05).
+        if not state or state.price <= 0:
             return
         payload = {
             "type": "quote",
@@ -486,7 +489,7 @@ class BaseMarketHub:
             self._clients.pop(ws, None)
 
     def _fold_print(
-        self, symbol: str, price: float, size: float, ts_ms: int | None
+        self, symbol: str, price: float, size: float, ts_ms: int | None, *, priced: bool = True
     ) -> Bar | None:
         """Sync half of print ingestion (usable from sync stream handlers):
         fold the print into the minute-bar authority and return the minute it
@@ -494,17 +497,17 @@ class BaseMarketHub:
         if ts_ms is None:
             ts_ms = int(time.time() * 1000)
         self._last_print_ms[symbol] = ts_ms
-        _forming, completed = self.bars.on_print(symbol, price, size, ts_ms)
+        _forming, completed = self.bars.on_print(symbol, price, size, ts_ms, priced=priced)
         return completed
 
     async def _ingest_print(
-        self, symbol: str, price: float, size: float, ts_ms: int | None
+        self, symbol: str, price: float, size: float, ts_ms: int | None, *, priced: bool = True
     ) -> None:
         """Fold an admitted print into the minute-bar authority. The forming
         bar is NOT broadcast here — it rides the next (throttled) quote frame;
         a minute this print completed goes out immediately as a `bar` frame so
         the browser seals it."""
-        completed = self._fold_print(symbol, price, size, ts_ms)
+        completed = self._fold_print(symbol, price, size, ts_ms, priced=priced)
         if completed is not None:
             await self._broadcast_bar(symbol, completed)
 
@@ -1106,6 +1109,13 @@ class AlpacaMarketStreamHub(BaseMarketHub):
         except Exception:
             logger.debug("Tape detector failed for %s", symbol, exc_info=True)
 
+        size = float(item.get("s") or 0)
+        ts_ms = parse_ts_ms(item.get("t"))
+        # Candles follow the SIP bar rule (what Alpaca's own bars and ToS draw):
+        # every print counts toward volume, only round lots set OHLC. Odd lots
+        # sit off the NBBO — fed to high/low they drew a phantom wick on every
+        # live minute (SPCX 2026-10-09: TRF odd lots 30bp under the real low).
+        odd_lot = bool(conditions) and "I" in conditions
         if conditions:
             excluded = {c for c in conditions if c in TRADE_EXCLUDE_CONDITIONS}
             if excluded:
@@ -1113,16 +1123,17 @@ class AlpacaMarketStreamHub(BaseMarketHub):
                 # sale, but they ARE the pre/post candles — feed the bar
                 # authority (band-checked, no corroboration) and stop there.
                 if excluded <= {"T"} and self._ext_print_plausible(symbol, price_f):
-                    await self._ingest_print(
-                        symbol, price_f, float(item.get("s") or 0), parse_ts_ms(item.get("t"))
-                    )
+                    await self._ingest_print(symbol, price_f, size, ts_ms, priced=not odd_lot)
+                else:
+                    self.bars.on_print(symbol, price_f, size, ts_ms or int(time.time() * 1000), priced=False)
                 return
 
         state = self._quotes.get(symbol)
         ref = self._prev_prices.get(symbol)
         if ref is None and state and state.prev_close:
             ref = state.prev_close
-        if ref and conditions and "I" in conditions and abs(price_f / ref - 1) > TICK_BAND_PCT_ODD_LOT:
+        if ref and odd_lot and abs(price_f / ref - 1) > TICK_BAND_PCT_ODD_LOT:
+            self.bars.on_print(symbol, price_f, size, ts_ms or int(time.time() * 1000), priced=False)
             return
         # When an out-of-band print is admitted via corroboration, the HELD prior
         # print was real too — alerts must see the full swept path (prev → held →
@@ -1202,10 +1213,9 @@ class AlpacaMarketStreamHub(BaseMarketHub):
             state.sparkline = [*state.sparkline[:-1], round(price_f, 4)]
         else:
             state.sparkline = [round(price_f, 4)]
-        # Admitted print → forming minute (rides the broadcast just below).
-        await self._ingest_print(
-            symbol, price_f, float(item.get("s") or 0), parse_ts_ms(item.get("t"))
-        )
+        # Admitted print → forming minute (rides the broadcast just below). An
+        # odd lot still moves the last price (thin names) but not the candle.
+        await self._ingest_print(symbol, price_f, size, ts_ms, priced=not odd_lot)
         await self._broadcast_quote(symbol)
 
         if prev is not None:

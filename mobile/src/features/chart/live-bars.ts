@@ -40,9 +40,15 @@ function toBar(frame: BarFrame, time: number): Bar {
 /**
  * Fold one frame into `bars` in place (new objects, never mutating a fetched
  * bar). Intraday charts are extended-hours (the /api/bars default); daily+
- * charts take regular-session minutes only. Returns false when ignored.
+ * charts take regular-session minutes only. Returns false when ignored, and
+ * 'gap' when it appended past one or more missing buckets (frames were lost —
+ * a dropped or suspended socket — so the caller should refetch the hole).
  */
-export function applyBarFrame(bars: Bar[], frame: BarFrame, intervalMs: number): boolean {
+export function applyBarFrame(
+  bars: Bar[],
+  frame: BarFrame,
+  intervalMs: number,
+): boolean | 'gap' {
   if (bars.length === 0 || !(intervalMs > 0)) return false;
   if (!Number.isFinite(frame.close) || frame.close <= 0) return false;
   const intraday = intervalMs < DAY_MS;
@@ -98,16 +104,32 @@ export function applyBarFrame(bars: Bar[], frame: BarFrame, intervalMs: number):
   }
 
   bars.push(toBar(frame, bucket));
-  return true;
+  // Weekly/daily buckets are calendar-shaped (weekends, holidays): only an
+  // intraday step can be measured as a hole.
+  return intraday && bucket - lastTime > intervalMs ? 'gap' : true;
 }
 
 const EMPTY: Bar[] = [];
 
-/** The fetched series with serv's live bar frames folded in, repainted at most once per animation frame. */
-export function useLiveBars(symbol: string, fetched: Bar[] | undefined, timeframe: string): Bar[] {
+/**
+ * The fetched series with serv's live bar frames folded in, repainted at most
+ * once per animation frame. `onGap` fires when a frame lands past missing
+ * candles; the refetch it triggers replaces the series, hole filled.
+ */
+export function useLiveBars(
+  symbol: string,
+  fetched: Bar[] | undefined,
+  timeframe: string,
+  onGap?: () => void,
+): Bar[] {
   const base = fetched ?? EMPTY;
   const [bars, setBars] = useState<Bar[]>(base);
   const ref = useRef<Bar[]>(base);
+  const onGapRef = useRef(onGap);
+
+  useEffect(() => {
+    onGapRef.current = onGap;
+  }, [onGap]);
 
   useEffect(() => {
     ref.current = base.slice();
@@ -119,7 +141,9 @@ export function useLiveBars(symbol: string, fetched: Bar[] | undefined, timefram
     if (!symbol || !intervalMs) return;
     let raf: number | null = null;
     const unsubscribe = subscribeBarFrames(symbol, (frame) => {
-      if (!applyBarFrame(ref.current, frame, intervalMs)) return;
+      const applied = applyBarFrame(ref.current, frame, intervalMs);
+      if (!applied) return;
+      if (applied === 'gap') onGapRef.current?.();
       raf ??= requestAnimationFrame(() => {
         raf = null;
         setBars(ref.current.slice());

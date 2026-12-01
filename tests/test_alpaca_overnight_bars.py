@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from brokers.alpaca import AlpacaAdapter, StockBar
+from brokers.alpaca import AlpacaAdapter, AlpacaError, StockBar
 
 
 def _adapter(*, data_feed: str = "sip") -> AlpacaAdapter:
@@ -17,6 +17,67 @@ def _adapter(*, data_feed: str = "sip") -> AlpacaAdapter:
         secret="test-secret",
         data_feed=data_feed,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before", [None, datetime(2026, 9, 29, tzinfo=UTC)])
+@pytest.mark.parametrize("has_more", [False, True])
+async def test_latest_bars_keep_sip_when_overnight_feed_is_denied(before, has_more) -> None:
+    adapter = _adapter()
+    raw = {"t": "2026-09-28T14:00:00Z", "o": 500, "h": 501,
+           "l": 499, "c": 500.5, "v": 100}
+
+    async def fetch(path, *, params):
+        if params["feed"] == "boats":
+            raise AlpacaError("403: subscription does not permit querying BOATS data")
+        assert params["feed"] == "sip"
+        if before is not None:
+            assert params["end"] == "2026-09-28T23:59:59Z"
+        return {"bars": [raw], "next_page_token": "older" if has_more else None}
+
+    adapter._aget_data = AsyncMock(side_effect=fetch)
+    bars, more = await adapter.aget_stock_bars_latest(
+        "SPY", timeframe="5Min", limit=1, before=before, extended_hours=True,
+    )
+    assert [bar.time for bar in bars] == [raw["t"]]
+    assert more is has_more
+
+
+@pytest.mark.asyncio
+async def test_latest_bars_still_raise_when_primary_feed_fails() -> None:
+    adapter = _adapter()
+
+    async def fetch(path, *, params):
+        if params["feed"] == "sip":
+            raise AlpacaError("primary feed unavailable")
+        return {"bars": [], "next_page_token": None}
+
+    adapter._aget_data = AsyncMock(side_effect=fetch)
+    with pytest.raises(AlpacaError, match="primary feed unavailable"):
+        await adapter.aget_stock_bars_latest("SPY", timeframe="5Min", extended_hours=True)
+
+
+@pytest.mark.asyncio
+async def test_latest_bars_merge_available_overnight_feed() -> None:
+    adapter = _adapter()
+
+    async def fetch(path, *, params):
+        stamp = "2026-09-28T14:00:00Z" if params["feed"] == "sip" else "2026-09-29T01:00:00Z"
+        return {"bars": [{"t": stamp, "o": 500, "h": 501, "l": 499, "c": 500, "v": 10}]}
+
+    adapter._aget_data = AsyncMock(side_effect=fetch)
+    bars, more = await adapter.aget_stock_bars_latest("SPY", timeframe="5Min", extended_hours=True)
+    assert [bar.time for bar in bars] == ["2026-09-28T14:00:00Z", "2026-09-29T01:00:00Z"]
+    assert more is False
+
+
+@pytest.mark.asyncio
+async def test_latest_daily_bars_do_not_request_overnight_feed() -> None:
+    adapter = _adapter()
+    adapter._aget_data = AsyncMock(return_value={"bars": []})
+    assert await adapter.aget_stock_bars_latest("SPY", extended_hours=True) == ([], False)
+    adapter._aget_data.assert_awaited_once()
+    assert adapter._aget_data.await_args.kwargs["params"]["feed"] == "sip"
 
 
 def test_merge_bars_by_time_unions_without_duplicates() -> None:

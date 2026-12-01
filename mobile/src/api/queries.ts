@@ -202,6 +202,10 @@ export function useBars(symbol: string, timeframe = '1Day', days = 180) {
     // Live frames move the forming candle; this reconciles sealed bars with
     // the vendor (the futures stream skips ticks, so live wicks run short).
     refetchInterval: timeframe === '1Day' || timeframe === '1Week' ? 300_000 : 60_000,
+    // A backgrounded app's socket is suspended, so every minute spent in
+    // another app is missing from the live fold — refetch the moment we're
+    // foreground again (focusManager is wired to AppState in _layout).
+    refetchOnWindowFocus: 'always',
   });
 }
 

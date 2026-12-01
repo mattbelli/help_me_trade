@@ -658,3 +658,62 @@ def test_waf_gate_cooldown_raises_before_pacing(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(BrokerError, match="cooldown"):
         smd._waf_gate()
     assert time.monotonic() - start < 0.5  # never slept the 5s spacing
+
+
+# ---- Cash-index spelling: bare "SPX" ↔ Schwab's "$SPX" -----------------------
+
+
+_INDEX_QUOTES_PAYLOAD = {
+    "$SPX": {
+        "quote": {"lastPrice": 7642.5, "closePrice": 7663.43, "totalVolume": 1_102_250_007},
+        "regular": {"regularMarketLastPrice": 7642.5},
+        "extended": {},
+    }
+}
+
+
+@pytest.mark.asyncio
+async def test_bars_request_bare_index_as_vendor_spelling() -> None:
+    """Watchlist/board store "SPX"; Schwab price history needs "$SPX".
+
+    The bare form returns an empty candle list from Schwab, which is what
+    silently blanked SPX's prices in the watchlist (2026-10-23).
+    """
+    client = MagicMock()
+    client.get_price_history.return_value = _FakeResponse(_candles_payload())
+    provider = _provider(client)
+
+    start = datetime(2026, 10, 1, tzinfo=UTC)
+    end = datetime(2026, 10, 23, tzinfo=UTC)
+    await provider.aget_stock_bars_range("SPX", timeframe="1Day", start=start, end=end)
+
+    assert client.get_price_history.call_args.args[0] == "$SPX"
+
+
+@pytest.mark.asyncio
+async def test_bars_batch_keeps_requested_spelling_as_dict_key() -> None:
+    """A batch asking for "SPX" must hand back a "SPX" key, not "$SPX"."""
+    client = MagicMock()
+    client.get_price_history.return_value = _FakeResponse(_candles_payload())
+    provider = _provider(client)
+
+    out = await provider.aget_stock_bars_batch(["SPX", "QQQ"], timeframe="1Day", days=8)
+
+    assert set(out) == {"SPX", "QQQ"}
+    assert client.get_price_history.call_args_list[0].args[0] in {"$SPX"}
+    assert client.get_price_history.call_args_list[1].args[0] == "QQQ"
+
+
+@pytest.mark.asyncio
+async def test_aget_quotes_bare_index_asks_vendor_and_keys_back() -> None:
+    """get_quotes must be called with "$SPX" and the result keyed by "SPX"."""
+    client = MagicMock()
+    client.get_quotes.return_value = _FakeResponse(_INDEX_QUOTES_PAYLOAD)
+    provider = _provider(client)
+
+    result = await provider.aget_quotes(["SPX"])
+
+    assert client.get_quotes.call_args.args[0] == ["$SPX"]
+    assert set(result) == {"SPX"}
+    assert result["SPX"]["prev_close"] == pytest.approx(7663.43)
+    assert result["SPX"]["regular_last"] == pytest.approx(7642.5)

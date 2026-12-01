@@ -64,7 +64,7 @@ export default function SymbolDetailScreen() {
   const quote = symbol ? market.data?.quotes[symbol] : undefined;
   const bars = useBars(symbol, iv.timeframe, iv.days);
   useFocusSymbol(symbol);
-  const chartBars = useLiveBars(symbol, bars.data?.bars, iv.timeframe);
+  const chartBars = useLiveBars(symbol, bars.data?.bars, iv.timeframe, bars.refetch);
   // Today's daily bar for "Open" — tiny fetch, cached separately from the chart.
   const dailyBars = useBars(symbol, '1Day', 7);
   const ticker = useTicker(symbol);

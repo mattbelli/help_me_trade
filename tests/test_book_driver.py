@@ -362,6 +362,60 @@ def test_armed_cycle_self_sized_proposals_block_shorts_drop_unsized(
     assert statuses == {"AAPL": "proposed", "IWM": "short_blocked", "CVX": "no_size"}
 
 
+def test_armed_cycle_refuses_add_while_a_protective_stop_rests(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Alpaca 403s an opening buy while an opposite-side stop is working
+    (AAPL 2026-11-27, exec_baa2a16b4e96). The book must not advance that add:
+    the chokepoint does not cancel protective stops for a buy, so the phone
+    approval could only ever fail. Drop it at the proposal step."""
+    db = tmp_path / "t.db"
+    seed_default_strategies(db_path=db)
+    update_strategy("book_deepseek", enabled=True, notional_usd=300.0, db_path=db)
+
+    from decimal import Decimal
+
+    from db.order_executions import create_execution_record
+
+    create_execution_record(
+        execution_id="exec_stop_aapl",
+        proposal_id="stop|exec_entry",
+        session_id=None,
+        symbol="AAPL",
+        side="sell",
+        qty=Decimal("57"),
+        order_type="stop",
+        limit_price=None,
+        execution_mode="paper",
+        status="submitted",
+        broker="alpaca",
+        broker_order_id="broker-stop-aapl",
+        account_id="acct_alpaca_deepseek",
+        db_path=db,
+    )
+
+    captured: list[Any] = []
+
+    async def fake_propose(candidate: Any, *, db_path: Path) -> dict[str, Any]:
+        captured.append(candidate)
+        return {"status": "proposed"}
+
+    import trading.proposal_intake as intake
+
+    monkeypatch.setattr(intake, "propose_trade", fake_propose)
+    out = asyncio.run(
+        run_book_cycle(
+            "deepseek", now_et=NOW, db_path=db, llm=FakeLLM([GOOD_RESPONSE])
+        )
+    )
+    assert out["status"] == "ok" and out["armed"] is True
+    assert captured == []
+    statuses = {p["symbol"]: p["status"] for p in out["proposals"]}
+    assert statuses == {"AAPL": "resting_stop_conflict", "IWM": "short_blocked"}
+    aapl = next(p for p in out["proposals"] if p["symbol"] == "AAPL")
+    assert "opposite-side stop" in aapl["reason"]
+
+
 def test_analysis_crash_retries_then_stamps_error_report(tmp_path: Path) -> None:
     class ExplodingLLM:
         provider = "deepseek"

@@ -330,7 +330,12 @@ async def api_watchlist_market(symbols: str = ""):
     # Any requested symbol with no fresh volume profile gets one built in the
     # background (deduped/cooldowned) so RVOL works for ANY stock, not just the
     # nightly-precomputed watchlist. It populates within a poll cycle.
+    # Cash indices are skipped: their vendor candles carry no volume (Schwab reports
+    # 0 for $SPX), so a profile can never form and the cooldown would just re-ask
+    # Schwab every 10 minutes forever.
     for sym in symbol_list:
+        if classify_symbol(sym) == "index":
+            continue
         if load_profile(sym) is None:
             session_type = "globex" if sym.startswith("/") else "rth"
             _schedule_profile_build(provider, sym, session=session_type)

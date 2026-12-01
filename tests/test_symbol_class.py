@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from brokers.symbol_class import classify_symbol, rest_provider_for
+from brokers.symbol_class import classify_symbol, rest_provider_for, vendor_symbol
 
 
 @pytest.mark.parametrize(
@@ -28,6 +28,18 @@ from brokers.symbol_class import classify_symbol, rest_provider_for
         ("SPY", "equity"),
         ("AAPL", "equity"),
         ("BRK.B", "equity"),
+        # The BARE spelling users type into the watchlist is an index too
+        # (2026-10-23: it classified as equity, so it routed to Alpaca, got no
+        # bars, and vanished from the watchlist quote payload).
+        ("SPX", "index"),
+        ("spx", "index"),
+        ("NDX", "index"),
+        ("VIX", "index"),
+        ("RUT", "index"),
+        ("XSP", "index"),
+        # A weekly index ROOT is not a quotable cash index (Schwab has no "$SPXW"
+        # quote) — only the settled index names ride the alias map.
+        ("SPXW", "equity"),
     ],
 )
 def test_classify_truth_table(sym: str, expected: str) -> None:
@@ -46,6 +58,8 @@ def test_future_and_crypto_do_not_collide() -> None:
     [
         ("/ESU25", "schwab"),
         ("$SPX", "schwab"),
+        ("SPX", "schwab"),
+        ("NDX", "schwab"),
         ("SPY", "alpaca"),
         ("BTC/USD", "alpaca"),
         ("AAPL240119C00190000", "alpaca"),
@@ -53,3 +67,25 @@ def test_future_and_crypto_do_not_collide() -> None:
 )
 def test_rest_provider_routing(sym: str, provider: str) -> None:
     assert rest_provider_for(sym) == provider
+
+
+@pytest.mark.parametrize(
+    ("sym", "expected"),
+    [
+        # Bare cash index → Schwab's "$" spelling (its price history returns an
+        # empty candle list for the bare form, which is what blanked SPX).
+        ("SPX", "$SPX"),
+        (" spx ", "$SPX"),
+        ("NDX", "$NDX"),
+        ("VIX", "$VIX"),
+        # Already vendor-spelled → unchanged (never double-prefixed).
+        ("$SPX", "$SPX"),
+        # Everything else passes through untouched.
+        ("SPY", "SPY"),
+        ("/ESU25", "/ESU25"),
+        ("BTC/USD", "BTC/USD"),
+        ("AAPL240119C00190000", "AAPL240119C00190000"),
+    ],
+)
+def test_vendor_symbol(sym: str, expected: str) -> None:
+    assert vendor_symbol(sym) == expected

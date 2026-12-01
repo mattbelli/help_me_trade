@@ -273,6 +273,10 @@ _DECISION_CONTRACT = (
     "before the next regular open. limit/ext REQUIRE a numeric limit_price. Your "
     "standing GTC orders and resting stops appear in your pack's open-orders section "
     "every night — review them.\n"
+    "- A long entry CANNOT be placed while one of your own protective stops rests on "
+    "that symbol: the broker refuses an opening buy while an opposite-side stop is "
+    "working, so an advanced add there is dropped before it reaches the founder. "
+    "Wait for the stop to clear, and say that in the report instead of advancing it.\n"
     "- order_changes is how you manage what you already have; each becomes a phone "
     "proposal the founder approves like an entry, and acts on whatever is resting at "
     "approval time. action \"move_stop\" (+ numeric stop_price) re-triggers EVERY "
@@ -820,6 +824,37 @@ async def _propose_advanced(
             limit = None
             entry_style = "moo"
             order_type = "market"
+        # A protective stop and a new entry cannot coexist at Alpaca: an opening
+        # buy is refused 403 ("opposite side market/stop order exists") while our
+        # own GTC sell stop rests on the symbol. The chokepoint does not cancel
+        # protective stops for a BUY — only an immediate market exit may, and
+        # that path deliberately covers sells — so advancing this add would only
+        # produce a doomed phone approval. Drop it here with a status the caller
+        # can report; the analyst is told the same rule in its prompt.
+        from db.order_executions import list_open_protective_stops
+
+        resting = list_open_protective_stops(
+            cand.symbol.strip().upper(),
+            broker="alpaca",
+            account_id=strategy.get("account_id"),
+            db_path=db_path,
+        )
+        if resting:
+            logger.info(
+                "book %s advanced %s but %d protective stop(s) rest — no proposal",
+                book_id, cand.symbol, len(resting),
+            )
+            results.append(
+                {
+                    "symbol": cand.symbol,
+                    "status": "resting_stop_conflict",
+                    "reason": (
+                        f"{len(resting)} protective stop(s) resting; the broker "
+                        "refuses a buy while an opposite-side stop works"
+                    ),
+                }
+            )
+            continue
         notional = Decimal(str(cand.notional_usd))
         outcome = await propose_trade(
             TradeCandidate(

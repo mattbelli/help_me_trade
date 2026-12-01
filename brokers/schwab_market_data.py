@@ -16,7 +16,7 @@ from brokers.alpaca import StockBar
 from brokers.errors import BrokerError
 from brokers.schwab import SchwabError
 from brokers.schwab_auth import create_client
-from brokers.symbol_class import classify_symbol
+from brokers.symbol_class import classify_symbol, vendor_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -339,7 +339,10 @@ class SchwabMarketData:
         end: datetime,
         extended_hours: bool = False,
     ) -> list[StockBar]:
-        symbol = symbol.strip().upper()
+        # Bare cash-index names ("SPX") must go out as Schwab's "$SPX" — price
+        # history returns an empty candle list for the bare form, which is what
+        # silently blanked SPX in the watchlist.
+        symbol = vendor_symbol(symbol)
         if not symbol:
             raise BrokerError("Symbol is required")
 
@@ -492,7 +495,12 @@ class SchwabMarketData:
     def _fetch_quotes_sync(self, symbols: list[str]) -> dict[str, dict]:
         """Sync inner: call get_quotes, parse regular/extended/quote blocks."""
         _waf_gate()
-        response = self._client.get_quotes(symbols)
+        # Cash indices are spelled "$SPX" on the wire and "SPX" in our own tables:
+        # ask in the vendor spelling, then key the result by what the caller named
+        # (otherwise callers get a dict they can't look their own symbol up in).
+        vendor_of = {s: vendor_symbol(s) for s in symbols}
+        requested_of = {vendor: requested for requested, vendor in vendor_of.items()}
+        response = self._client.get_quotes(sorted(set(vendor_of.values())))
         _waf_check(response)
         payload = response.json()
         if not isinstance(payload, dict):
@@ -502,6 +510,7 @@ class SchwabMarketData:
         for sym, data in payload.items():
             if not isinstance(data, dict):
                 continue
+            sym = requested_of.get(sym, sym)
             regular = data.get("regular") or {}
             extended = data.get("extended") or {}
             quote = data.get("quote") or {}

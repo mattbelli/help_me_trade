@@ -570,6 +570,28 @@ async def test_form_t_print_feeds_bars_but_not_last_price() -> None:
 
 
 @pytest.mark.asyncio
+async def test_odd_lots_add_volume_but_never_shape_the_candle() -> None:
+    """SPCX 2026-10-09: TRF odd lots 30bp under the market drew a phantom lower
+    wick on every live minute. SIP/vendor bar rule: all prints → volume, only
+    last-sale round lots → OHLC (rebuilt minutes then match Alpaca exactly)."""
+    hub = AlpacaMarketStreamHub()
+    hub._quotes["SPCX"] = QuoteState(price=161.7, prev_close=161.0)
+    t = "2026-10-09T17:54:0"
+    await hub._on_trade({"S": "SPCX", "p": 161.70, "s": 100, "t": t + "0Z", "c": ["@"]})
+    await hub._on_trade({"S": "SPCX", "p": 161.2914, "s": 3, "t": t + "1Z", "c": ["@", "I"]})
+    await hub._on_trade({"S": "SPCX", "p": 161.272, "s": 100, "t": t + "2Z", "c": ["@", "4", "W"]})
+    await hub._on_trade({"S": "SPCX", "p": 161.80, "s": 200, "t": t + "3Z", "c": ["@"]})
+    bar = hub.bars.forming("SPCX")
+    assert (bar.open, bar.high, bar.low, bar.close) == (161.70, 161.80, 161.70, 161.80)
+    assert bar.volume == 403
+    # Extended-hours odd lots (Form-T + I) are volume-only too.
+    await hub._on_trade({"S": "SPCX", "p": 160.0, "s": 5, "t": "2026-10-09T21:00:00Z", "c": ["T"]})
+    await hub._on_trade({"S": "SPCX", "p": 159.5, "s": 2, "t": "2026-10-09T21:00:01Z", "c": ["T", "I"]})
+    pre = hub.bars.forming("SPCX")
+    assert pre.low == 160.0 and pre.volume == 7
+
+
+@pytest.mark.asyncio
 async def test_vendor_minute_and_daily_bars_are_forwarded_final() -> None:
     hub = AlpacaMarketStreamHub()
     ws = _FakeWs()

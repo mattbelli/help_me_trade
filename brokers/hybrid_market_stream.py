@@ -17,6 +17,9 @@ Extension point (NOT wired this round):
   • option — OPRA needs contract-symbol handling, an options-quote UI, and separate
     entitlement confirmation; classified correctly but not streamed. Options are
     simply not subscribed on the stream and have no REST bar route either.
+  • index aliases — bare cash-index names ("SPX", what the watchlist stores) are
+    NOT streamed; they price off the REST poll. The "$SPX" spelling (the chart's
+    canonical form) streams over Schwab level-one equities like before.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ from brokers.market_stream import (
     BaseMarketHub,
 )
 from brokers.schwab_market_stream import SchwabMarketStreamHub
-from brokers.symbol_class import SCHWAB_CLASSES, classify_symbol
+from brokers.symbol_class import INDEX_ALIASES, SCHWAB_CLASSES, classify_symbol
 from config.settings import broker_is_configured
 from trading.market_hours import _ET
 
@@ -50,8 +53,8 @@ MAX_WS_SYMBOLS_ALPACA = 500
 def _stream_partition(symbols: set[str]) -> tuple[set[str], set[str], set[str]]:
     """Split *symbols* into (alpaca_stream, schwab_stream, crypto_stream) slices.
 
-    equity → Alpaca child, future → Schwab child, crypto → Alpaca crypto child.
-    Options are dropped (documented stream extension point).
+    equity → Alpaca child, future/"$" index → Schwab child, crypto → Alpaca crypto
+    child. Options and bare index aliases ("SPX") are dropped (REST-polled).
     """
     alpaca: set[str] = set()
     schwab: set[str] = set()
@@ -59,7 +62,8 @@ def _stream_partition(symbols: set[str]) -> tuple[set[str], set[str], set[str]]:
     for s in symbols:
         cls = classify_symbol(s)
         if cls in SCHWAB_CLASSES:
-            schwab.add(s)
+            if s.strip().upper() not in INDEX_ALIASES:
+                schwab.add(s)
         elif cls == "equity":
             alpaca.add(s)
         elif cls == "crypto":
