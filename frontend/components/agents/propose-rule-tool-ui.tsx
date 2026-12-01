@@ -4,7 +4,13 @@ import { makeAssistantToolUI } from "@assistant-ui/react";
 import { CheckCircle2Icon, Loader2Icon, XCircleIcon } from "lucide-react";
 
 import { RuleProposalCard } from "@/components/agents/rule-proposal-card";
+import {
+  ruleOutcomeBanner,
+  type RuleProposalResult as ProposalResult,
+} from "@/lib/proposal-outcome";
 import { cn } from "@/lib/utils";
+
+export { ruleOutcomeBanner };
 
 type RuleAction = {
   type?: string;
@@ -21,16 +27,6 @@ type RuleSpec = {
 
 type ProposalArgs = {
   spec?: RuleSpec;
-};
-
-type ProposalResult = {
-  status?: string;
-  rule_id?: string;
-  rule_name?: string;
-  enabled?: boolean;
-  summary?: string;
-  message?: string;
-  error?: string;
 };
 
 function isProposalResult(value: unknown): value is ProposalResult {
@@ -140,33 +136,16 @@ export const ProposeRuleToolUI = makeAssistantToolUI<ProposalArgs, ProposalResul
       }
 
       if (result && isProposalResult(result)) {
-        if (result.error || isError) {
-          return (
-            <ProposalStatusBanner
-              variant="rejected"
-              title="Could not arm alert rule"
-              description={result.error ?? "The create_rule tool returned an error."}
-            />
-          );
-        }
-
-        const name = result.rule_name ?? args.spec?.name ?? "Alert rule";
-        // A trade-action rule is force-disabled at creation (db/ai_tables.py).
-        // Never paint that green "Armed" — nothing is watching until the user
-        // enables it himself.
-        const armed = result.enabled !== false;
-
+        const outcome = ruleOutcomeBanner(
+          result,
+          args.spec?.name,
+          Boolean(isError),
+        );
         return (
           <ProposalStatusBanner
-            variant={armed ? "success" : "rejected"}
-            title={armed ? `Armed: ${name}` : `Saved, not armed: ${name}`}
-            description={
-              result.message ??
-              result.summary ??
-              (armed
-                ? "Rule saved and enabled — the signal scan will evaluate it."
-                : "Rule saved but DISABLED — enable it yourself to start watching.")
-            }
+            variant={outcome.variant}
+            title={outcome.title}
+            description={outcome.description}
           />
         );
       }

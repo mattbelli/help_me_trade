@@ -179,15 +179,19 @@ def strategy_conviction(
         return None
     data = load_strategy_stats(path)
     ev_ci = s.get("ev_ci_pct")
+    is_validated = s.get("validated") == "validated"
+    n_setups = s.get("n_setups")
     return {
         "basis": "strategy_backtest",
         "strategy_id": strategy_id,
         "label": s.get("label"),
-        "win_prob": s.get("win_rate"),  # back-compat (winProb on phone, UI score card)
+        "win_prob": s.get("win_rate") if is_validated else None,
         "win_rate": s.get("win_rate"),
         "ev_pct": s.get("ev_pct"),
         "ev_ci_pct": ev_ci if isinstance(ev_ci, list) else None,
-        "n_setups": s.get("n_setups"),
+        "n_setups": n_setups,
+        "n_samples": n_setups,
+        "sufficient": bool(is_validated and n_setups),
         "per_year_positive": s.get("per_year_positive"),
         "validated": s.get("validated"),
         "method": s.get("method"),

@@ -333,5 +333,5 @@ export function getStrategies(): Promise<{ strategies: Strategy[] }> {
 }
 
 export function updateStrategy(id: string, patch: Record<string, unknown>): Promise<unknown> {
-  return apiFetch(`/api/strategies/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch });
+  return apiFetch(`/api/strategies/${encodeURIComponent(id)}`, { method: 'PUT', body: patch });
 }

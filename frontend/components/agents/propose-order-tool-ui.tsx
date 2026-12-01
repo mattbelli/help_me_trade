@@ -4,32 +4,14 @@ import { makeAssistantToolUI } from "@assistant-ui/react";
 import { CheckCircle2Icon, Loader2Icon, XCircleIcon } from "lucide-react";
 
 import { OrderProposalCard } from "@/components/agents/order-proposal-card";
+import {
+  executionOutcomeBanner,
+  type OrderProposalArgs as ProposalArgs,
+  type OrderProposalResult as ProposalResult,
+} from "@/lib/proposal-outcome";
 import { cn } from "@/lib/utils";
 
-type ProposalArgs = {
-  symbol?: string;
-  side?: string;
-  qty?: number;
-  order_type?: string;
-  limit_price?: number;
-  asset_class?: string;
-  occ_symbol?: string;
-  option_underlying?: string;
-  option_expiration?: string;
-  option_strike?: number;
-  option_right?: string;
-  multiplier?: number;
-  held_qty?: number;
-};
-
-type ProposalResult = {
-  status?: string;
-  execution_mode?: string;
-  execution_id?: string;
-  proposal?: ProposalArgs;
-  message?: string;
-  error?: string;
-};
+export { executionOutcomeBanner };
 
 function isProposalResult(value: unknown): value is ProposalResult {
   return typeof value === "object" && value !== null;
@@ -84,56 +66,6 @@ function ProposalStatusBanner({
       </div>
     </div>
   );
-}
-
-function executionOutcomeBanner(result: ProposalResult): {
-  variant: "success" | "rejected" | "dry_run";
-  title: string;
-  description: string;
-} {
-  const proposal = result.proposal;
-  const side = (proposal?.side ?? "buy").toUpperCase();
-  const qty = proposal?.qty ?? "—";
-  const symbol = proposal?.symbol ?? "—";
-  const isOption =
-    proposal?.asset_class === "us_option" || proposal?.occ_symbol != null;
-  const label = isOption
-    ? `${side} ${qty} ${proposal?.option_underlying ?? symbol} ${proposal?.option_right === "C" ? "call" : proposal?.option_right === "P" ? "put" : "option"} contract(s)`
-    : `${side} ${qty} ${symbol}`;
-  const execId = result.execution_id;
-  const trace = execId ? ` Execution ID: ${execId}.` : "";
-
-  if (result.status === "rejected" || result.error) {
-    return {
-      variant: "rejected",
-      title: "Rejected",
-      description: `Rejected: ${result.error ?? result.message ?? "Order was rejected."}${trace}`,
-    };
-  }
-
-  if (result.status === "submitted" || result.execution_mode === "paper") {
-    return {
-      variant: "success",
-      title: "Submitted to Alpaca paper",
-      description: `${label} sent to Alpaca paper account.${trace}`,
-    };
-  }
-
-  if (result.status === "dry_run" || result.execution_mode === "dry_run") {
-    return {
-      variant: "dry_run",
-      title: "DRY RUN — no order placed",
-      description:
-        result.message ??
-        `Would ${label} — logged only, not sent to broker.${trace}`,
-    };
-  }
-
-  return {
-    variant: "success",
-    title: `Proposal recorded: ${label}`,
-    description: (result.message ?? "Order recorded.") + trace,
-  };
 }
 
 export const ProposeOrderToolUI = makeAssistantToolUI<ProposalArgs, ProposalResult>(
@@ -192,18 +124,7 @@ export const ProposeOrderToolUI = makeAssistantToolUI<ProposalArgs, ProposalResu
       }
 
       if (result && isProposalResult(result)) {
-        if (result.error || isError) {
-          const outcome = executionOutcomeBanner(result);
-          return (
-            <ProposalStatusBanner
-              variant={outcome.variant}
-              title={outcome.title}
-              description={outcome.description}
-            />
-          );
-        }
-
-        const outcome = executionOutcomeBanner(result);
+        const outcome = executionOutcomeBanner(result, Boolean(isError));
         return (
           <ProposalStatusBanner
             variant={outcome.variant}

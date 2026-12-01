@@ -37,7 +37,10 @@ import {
 } from "@/lib/manual-trading-api";
 import { useNbboQuote } from "@/lib/use-nbbo-quote";
 import type { ChannelId } from "@/lib/workspace/channels";
-import { useChannelSymbol } from "@/lib/workspace/use-channel-store";
+import {
+  useChannelStore,
+  useChannelSymbol,
+} from "@/lib/workspace/use-channel-store";
 import { useManualQtyStore } from "@/lib/workspace/use-manual-qty-store";
 import { usePagePoll } from "@/lib/workspace/use-page-poll";
 import type { WidgetProps } from "@/lib/workspace/widget-registry";
@@ -168,7 +171,9 @@ export function TradeTicketWidget({ config, onConfigChange }: WidgetProps) {
   const priceValid =
     orderType === "market" ||
     (Number.isFinite(Number(limitPrice)) && Number(limitPrice) > 0);
-  const ready = Boolean(symbol) && qtyValid && priceValid && !sending;
+  const symbolCommitted = symbolDraft.trim().toUpperCase() === symbol;
+  const ready =
+    Boolean(symbol) && symbolCommitted && qtyValid && priceValid && !sending;
 
   const send = useCallback(async () => {
     if (!ready) return;
@@ -236,8 +241,11 @@ export function TradeTicketWidget({ config, onConfigChange }: WidgetProps) {
       setSymbolDraft(symbol);
       return;
     }
+    if (channel !== "none") {
+      useChannelStore.getState().setChannelSymbol(channel, next);
+    }
     onConfigChange({ symbol: next });
-  }, [symbolDraft, symbol, onConfigChange]);
+  }, [symbolDraft, symbol, channel, onConfigChange]);
 
   if (accountsError) {
     return <WidgetError message="Can't load trading accounts" />;

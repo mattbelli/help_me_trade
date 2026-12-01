@@ -123,7 +123,7 @@ def extract_memories_from_turn(
     ]
 
     try:
-        raw = complete_for_extraction(llm, messages, max_tokens=400)
+        raw = complete_for_extraction(llm, messages, max_tokens=1024)
         candidates = _parse_llm_memories(raw)
     except Exception as exc:  # noqa: BLE001 — LLM-or-nothing, fail-soft
         logger.warning("LLM memory extraction failed: %s", exc)

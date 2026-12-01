@@ -319,9 +319,9 @@ def _attempt_day_count(
 def _engine_deploy_proxy(*, db_path: Path) -> date | None:
     """Earliest expected-lane attempt, used when no explicit deploy row exists.
 
-    ``lane_stats.series`` is newest-first (ORDER BY date DESC), so the OLDEST
-    observation is the LAST element — reading [0] here silently turned the
-    proxy into "latest activity" and killed the grace path (review catch)."""
+    ``lane_stats.series`` returns points oldest-first (reversing its
+    ``ORDER BY date DESC`` query), so ``points[0][0]`` is the earliest
+    recorded date for each counter."""
     observed: list[date] = []
     for lane in ALARM_EXPECTED_LANES:
         attempt_counters, _ = _EXPECTED_LANE_COUNTERS[lane]
@@ -329,7 +329,7 @@ def _engine_deploy_proxy(*, db_path: Path) -> date | None:
             points = lane_stats.series(lane, counter, 1_000_000, db_path=db_path)
             if points:
                 try:
-                    observed.append(date.fromisoformat(points[-1][0]))
+                    observed.append(date.fromisoformat(points[0][0]))
                 except ValueError:
                     continue
     return min(observed) if observed else None

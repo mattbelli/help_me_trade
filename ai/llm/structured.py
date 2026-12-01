@@ -145,20 +145,46 @@ def parse_structured(raw: str, model: type[T]) -> T | None:
         return None
 
 
+REASONING_MIN_MAX_TOKENS = 4096
+
+
+def effective_max_tokens(llm: Any, max_tokens: int) -> int:
+    """Enforce a higher token floor for thinking/reasoning models (e.g. DeepSeek)
+    whose reasoning tokens count against ``max_tokens`` and would otherwise starve
+    the visible output."""
+    raw_provider = getattr(llm, "provider", "")
+    provider = raw_provider.lower() if isinstance(raw_provider, str) else ""
+    model_parts = [
+        v.lower()
+        for attr in ("model", "_model")
+        if isinstance((v := getattr(llm, attr, None)), str)
+    ]
+    model = " ".join(model_parts)
+    if (
+        "deepseek" in provider
+        or "deepseek" in model
+        or "reasoner" in model
+        or "thinking" in model
+    ):
+        return max(max_tokens, REASONING_MIN_MAX_TOKENS)
+    return max_tokens
+
+
 def complete_for_extraction(
     llm: Any,
     messages: list[LLMMessage],
     *,
     max_tokens: int = 1024,
 ) -> str:
+    budget = effective_max_tokens(llm, max_tokens)
     complete_json = getattr(llm, "complete_json", None)
     if callable(complete_json):
         return complete_json(
             messages,
-            max_tokens=max_tokens,
+            max_tokens=budget,
             temperature=EXTRACTION_TEMPERATURE,
         )
-    return llm.complete(messages, max_tokens=max_tokens)
+    return llm.complete(messages, max_tokens=budget)
 
 
 def parse_with_retry(

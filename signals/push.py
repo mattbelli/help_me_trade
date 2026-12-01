@@ -668,18 +668,36 @@ def _la_content_state(
         out["extendedHours"] = style == "book_ext"
     score = proposal.get("score")
     if isinstance(score, dict):
-        # Forward the calibration verdict, never a bare number: when the sample is
-        # insufficient or no win_prob exists, ship ONLY the "unproven" flag and NO
-        # winProb/evPct keys (the 07-08 leak was stripping exactly this qualifier).
-        # When the number is trustworthy, its qualifier (ci_low + n_samples) travels
-        # inseparably with it.
+        # Forward the calibration verdict, never a bare number:
+        # - strategy_backtest scores are trustworthy only when validated == "validated"
+        #   and sufficient (never strong-unverified, pilot, or exploratory).
+        # - generic scorer scores are trustworthy only when sufficient AND not low_confidence.
+        # In all other cases ship ONLY calibration="unproven" and NO winProb/evPct.
         win_prob = score.get("win_prob")
-        if not score.get("sufficient") or win_prob is None:
+        is_strategy = score.get("basis") == "strategy_backtest"
+        if is_strategy:
+            trustworthy = (
+                win_prob is not None
+                and score.get("validated") == "validated"
+                and bool(score.get("sufficient", True))
+            )
+        else:
+            trustworthy = (
+                win_prob is not None
+                and bool(score.get("sufficient"))
+                and not score.get("low_confidence")
+            )
+        if not trustworthy:
             out["calibration"] = "unproven"
         else:
             out["winProb"] = win_prob
-            out["ciLow"] = score.get("ci_low")
-            out["nSamples"] = score.get("n_samples")
+            ci_low = score.get("ci_low")
+            if ci_low is not None:
+                out["ciLow"] = ci_low
+            n_samples = score.get("n_samples")
+            if n_samples is None and is_strategy:
+                n_samples = score.get("n_setups")
+            out["nSamples"] = n_samples
             ev_pct = score.get("ev_pct")
             if ev_pct is not None:
                 out["evPct"] = ev_pct

@@ -47,7 +47,7 @@ def run_reflection() -> dict[str, Any]:
             content=f"Reflect on this trading session data:\n{context}",
         ),
     ]
-    raw = complete_for_extraction(llm, messages, max_tokens=800)
+    raw = complete_for_extraction(llm, messages, max_tokens=2000)
     summary, lessons = _parse_reflection(raw)
 
     candidates = [
@@ -95,4 +95,4 @@ def _parse_reflection(raw: str) -> tuple[str, list[dict[str, Any]]]:
                 elif isinstance(item, str):
                     normalized.append({"title": "Lesson", "content": item})
             return summary, normalized
-    return raw.strip(), [{"title": "Reflection", "content": raw}]
+    return raw.strip(), []

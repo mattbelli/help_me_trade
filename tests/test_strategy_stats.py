@@ -61,6 +61,8 @@ def test_conviction_maps_validated_strategy(tmp_path: Path) -> None:
     assert c["ev_pct"] == 0.59
     assert c["ev_ci_pct"] == [0.38, 1.02]
     assert c["n_setups"] == 21462
+    assert c["n_samples"] == 21462
+    assert c["sufficient"] is True
     assert c["validated"] == "validated"
     assert c["source"] == _SAMPLE["source"]
     assert c["as_of"] == "2026-06-26"
@@ -72,7 +74,10 @@ def test_conviction_strong_unverified_has_null_ci(tmp_path: Path) -> None:
     assert c is not None
     assert c["validated"] == "strong-unverified"
     assert c["ev_ci_pct"] is None  # never fabricate a CI before significance testing
-    assert c["win_prob"] == 0.572
+    assert c["win_prob"] is None  # never ship bare win_prob before formal validation
+    assert c["sufficient"] is False
+    assert c["win_rate"] == 0.572
+    assert c["n_samples"] == 6624
 
 
 def test_unknown_strategy_returns_none(tmp_path: Path) -> None:

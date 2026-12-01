@@ -324,9 +324,57 @@ async def run_chat_loop(
     yield TextChunk(text or "I wasn't able to finish that — please try rephrasing.")
 
 
+_NO_TOOLS_WRAPUP = (
+    "Synthesize your final answer now from the tool results above without calling any further tools."
+)
+
+
+def _flatten_for_no_tools(convo: list[LLMMessage]) -> list[LLMMessage]:
+    """Flatten a tool-bearing conversation into plain system/user/assistant turns
+    so ``llm.complete()`` never sends orphan ``role="tool"`` messages or invalid
+    consecutive roles (which 400/422 on OpenAI, DeepSeek, OpenRouter, Anthropic)."""
+    has_tool_history = any(m.role == "tool" or m.tool_calls for m in convo)
+    if not has_tool_history:
+        return list(convo)
+
+    flat: list[LLMMessage] = []
+
+    def _append_coalesced(role: str, content: str) -> None:
+        if flat and flat[-1].role == role and role in ("user", "assistant"):
+            sep = "\n\n" if flat[-1].content and content else ""
+            flat[-1] = LLMMessage(role=role, content=f"{flat[-1].content}{sep}{content}")
+        else:
+            flat.append(LLMMessage(role=role, content=content))
+
+    for m in convo:
+        if m.role == "system":
+            flat.append(LLMMessage(role="system", content=m.content))
+        elif m.role == "user":
+            _append_coalesced("user", m.content)
+        elif m.role == "assistant":
+            if m.tool_calls:
+                text = (m.content or "").strip()
+                if not text:
+                    called = ", ".join(tc.name for tc in m.tool_calls if tc.name) or "tool"
+                    text = f"[Called tools: {called}]"
+                _append_coalesced("assistant", text)
+            elif m.content:
+                _append_coalesced("assistant", m.content)
+        elif m.role == "tool":
+            block = f"[Tool result ({m.name or 'tool'})]: {m.content}"
+            _append_coalesced("user", block)
+        else:
+            _append_coalesced("user", m.content)
+
+    if not flat or flat[-1].role != "user" or _NO_TOOLS_WRAPUP not in flat[-1].content:
+        _append_coalesced("user", _NO_TOOLS_WRAPUP)
+    return flat
+
+
 async def _degrade_no_tools(llm: Any, convo: list[LLMMessage], *, max_tokens: int) -> str:
     try:
-        return await asyncio.to_thread(llm.complete, convo, max_tokens=max_tokens)
+        plain = _flatten_for_no_tools(convo)
+        return await asyncio.to_thread(llm.complete, plain, max_tokens=max_tokens)
     except Exception as exc:
         logger.exception("no-tools completion failed")
         return f"Unable to reach the language model: {exc}"

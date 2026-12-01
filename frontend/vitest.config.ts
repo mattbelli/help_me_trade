@@ -9,6 +9,7 @@ export default defineConfig({
       "app/api/chat/route.test.ts",
       "lib/chart-engine/**/*.test.ts",
       "lib/bars-cache-persist.test.ts",
+      "lib/proposal-outcome.test.ts",
       "lib/workspace/watchlist-sort.test.ts",
     ],
     environment: "node",

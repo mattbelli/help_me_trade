@@ -11,7 +11,7 @@ from typing import Any
 from ai.memories import get_memory_service
 from ai.perception.resources import list_resources
 from ai.perf_context import format_perf_insights_for_llm, sanitize_trade_history_stats
-from ai.research.jobs import submit_research_job
+from ai.research.jobs import enqueue_research
 from db.account_scope import resolve_perf_scope
 from db.accounts import (
     account_is_execution_capable,
@@ -108,8 +108,9 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             "Read everything the app knows about a symbol — quote, RVOL, price levels "
             "(POC/VAH/VAL, prior day PDH/PDL, prior week PWH/PWL, prior month PMH/PML, "
             "52-week 52WH/52WL), technicals (vs 50/200-DMA, RSI, ATR), fundamentals, "
-            "earnings, recent news headlines, strategy playbook signals, the calibrated "
-            "decision score, and active alerts. "
+            "earnings, recent news headlines, strategy playbook signals, the decision "
+            "score (marked unproven unless sufficient and not low_confidence), and "
+            "active alerts. "
             "Use this FIRST for any question about a symbol's data/levels/signals — "
             "do NOT web_search for our own data, and do NOT derive a level by "
             "arithmetic when one of these is the answer."
@@ -727,7 +728,7 @@ async def execute_tool(name: str, args: dict[str, Any]) -> Any:
         else:
             depth = resolve_effort(str(depth_raw).strip().lower()).name
 
-        job_id = submit_research_job(topic=topic, symbol=sym, depth=depth)
+        job_id = await enqueue_research(topic=topic, symbol=sym, depth=depth)
 
         return {
             "job_id": job_id,
