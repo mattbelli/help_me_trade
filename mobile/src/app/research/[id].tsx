@@ -48,7 +48,14 @@ export default function ResearchScreen() {
             {research.isLoading ? (
               <Skeleton style={{ flex: 1 }} />
             ) : research.data ? (
-              <DocViewer content={research.data.markdown} mode="markdown" />
+              // No title prop: the research markdown leads with its own `# topic`,
+              // which buildReportDocument lifts into the masthead.
+              <DocViewer
+                content={research.data.markdown}
+                mode="markdown"
+                kicker="deep research"
+                stamp={research.data.created_at?.slice(0, 10) ?? null}
+              />
             ) : null}
           </View>
         </Stack>

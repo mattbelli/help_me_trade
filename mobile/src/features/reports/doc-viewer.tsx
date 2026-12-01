@@ -1,86 +1,92 @@
-import type { ReactElement } from 'react';
-import {
-  ScrollView,
-  Text as RNText,
-  type TextStyle,
-  type ViewStyle,
-} from 'react-native';
-import Markdown from 'react-native-markdown-display';
+/**
+ * DocViewer — renders a report through the shared HTML document (see
+ * report-document.ts) in a WebView, so markdown books and serv's HTML reports
+ * are one publication with one stylesheet.
+ *
+ * Was: react-native-markdown-display for markdown and a regex tag-strip for
+ * HTML. The strip only removed tags, so every flow_decomp report opened with
+ * its own <style> block as body text.
+ */
+import { useMemo, useState } from 'react';
+import { ActivityIndicator, Linking, View } from 'react-native';
+import { useRouter } from 'expo-router';
+import { WebView } from 'react-native-webview';
 
-import { fonts, spacing, useColors, useThemeMode } from '@/theme';
+import { useWatchlists } from '@/api/queries';
+import { symbolRoute } from '@/lib/symbol-route';
+import { useColors, useThemeMode } from '@/theme';
 
-function stripHtml(html: string): string {
-  return html.replace(/<[^>]+>/g, '').replace(/\n{3,}/g, '\n\n');
-}
+import { buildReportDocument, TICKER_SCHEME, type DocMode } from './report-document';
 
 export function DocViewer({
   content,
   mode,
+  title,
+  kicker,
+  stamp,
 }: {
   content: string;
-  mode: 'text' | 'html' | 'markdown';
-}): ReactElement {
-  // Subscribe to the theme so we re-render on switch, and key the render below on
-  // it — react-native-markdown-display memoizes on content, so without a fresh key
-  // it keeps the old palette's styles after a theme change.
-  const { resolved } = useThemeMode();
+  mode: DocMode;
+  title?: string | null;
+  kicker?: string | null;
+  stamp?: string | null;
+}) {
   const colors = useColors();
-  // Build styles at RENDER time. A module-scope style object captures the palette
-  // once at load and then shows stale, wrong-theme colors after a theme switch
-  // (e.g. dark-theme near-white text rendered on the light theme → invisible).
-  const monoTextStyle: TextStyle = {
-    fontFamily: fonts.mono,
-    fontSize: 13,
-    lineHeight: 21,
-    color: colors.text,
-  };
+  const router = useRouter();
+  // Rebuild the document on theme switch — the palette is baked into its CSS.
+  const { resolved } = useThemeMode();
+  const [ready, setReady] = useState(false);
 
-  const markdownStyles: Record<string, TextStyle | ViewStyle> = {
-    body: { color: colors.textMuted, fontFamily: fonts.mono, fontSize: 13, lineHeight: 21 },
-    heading1: { color: colors.accent, fontFamily: fonts.mono, fontSize: 20, fontWeight: '700', marginTop: 4, marginBottom: 12 },
-    heading2: { color: colors.accent, fontFamily: fonts.mono, fontSize: 17, fontWeight: '700', marginTop: 20, marginBottom: 10 },
-    heading3: { color: colors.accent, fontFamily: fonts.mono, fontSize: 15, fontWeight: '700', marginTop: 14, marginBottom: 8 },
-    paragraph: { marginTop: 0, marginBottom: 12 },
-    strong: { color: colors.text, fontWeight: '700' },
-    em: { color: colors.text, fontStyle: 'italic' },
-    bullet_list: { marginBottom: 12 },
-    ordered_list: { marginBottom: 12 },
-    list_item: { marginBottom: 6 },
-    blockquote: {
-      borderLeftWidth: 2,
-      borderLeftColor: colors.border,
-      paddingLeft: 12,
-      marginVertical: 12,
-      backgroundColor: 'transparent',
-      color: colors.textMuted,
-    },
-    hr: { backgroundColor: colors.border, height: 1, marginVertical: 20 },
-    link: { color: colors.accent, textDecorationLine: 'underline' },
-    code_inline: { fontFamily: fonts.mono, color: colors.text, backgroundColor: colors.surfaceRaised },
-    fence: { fontFamily: fonts.mono, color: colors.text, backgroundColor: colors.surfaceRaised, padding: 10, borderRadius: 6 },
-    code_block: { fontFamily: fonts.mono, color: colors.text, backgroundColor: colors.surfaceRaised, padding: 10, borderRadius: 6 },
-    table: { borderColor: colors.textFaint, borderWidth: 1, borderRadius: 6, marginVertical: 12 },
-    tr: { borderColor: colors.textFaint, borderBottomWidth: 1 },
-    th: { padding: 6, borderColor: colors.textFaint, backgroundColor: colors.bgInset, color: colors.text, fontWeight: '700' },
-    td: { padding: 6, borderColor: colors.textFaint, color: colors.text },
-  };
+  // The ticker whitelist: every symbol across the user's saved lists. Shape
+  // alone can't identify a ticker in this prose (DMA/RSI/EPS/GTC all look like
+  // one), so an unknown token stays plain text rather than becoming a bad link.
+  const watchlists = useWatchlists();
+  const symbols = useMemo(() => {
+    const all = new Set<string>();
+    for (const list of watchlists.data?.lists ?? []) {
+      for (const s of list.symbols) all.add(s.toUpperCase());
+    }
+    return [...all];
+  }, [watchlists.data]);
 
-  const textContent = mode === 'html' ? stripHtml(content) : content;
+  const html = useMemo(
+    () => buildReportDocument({ content, mode, colors, title, kicker, stamp, symbols }),
+    [content, mode, colors, title, kicker, stamp, symbols],
+  );
 
   return (
-    <ScrollView
-      key={resolved}
-      style={{ flex: 1 }}
-      contentContainerStyle={{
-        paddingHorizontal: spacing.md,
-        paddingBottom: spacing['5xl'],
-      }}
-    >
-      {mode === 'markdown' ? (
-        <Markdown style={markdownStyles}>{content}</Markdown>
-      ) : (
-        <RNText style={monoTextStyle}>{textContent}</RNText>
+    <View style={{ flex: 1, backgroundColor: colors.surface }}>
+      <WebView
+        key={resolved}
+        source={{ html }}
+        originWhitelist={['*']}
+        style={{ flex: 1, backgroundColor: colors.surface }}
+        // The document paints its own background; letting the WebView show
+        // through first flashes white on the dark theme.
+        opaque={false}
+        onLoadEnd={() => setReady(true)}
+        // Reports are our own content, so the only navigation that should ever
+        // happen is a tap: a ticker routes natively into the app, anything else
+        // is an external link and belongs in Safari.
+        onShouldStartLoadWithRequest={(req) => {
+          if (req.url.startsWith(TICKER_SCHEME)) {
+            const sym = decodeURIComponent(req.url.slice(TICKER_SCHEME.length));
+            if (sym) router.push(symbolRoute(sym));
+            return false;
+          }
+          if (req.url === 'about:blank' || req.url.startsWith('data:')) return true;
+          void Linking.openURL(req.url);
+          return false;
+        }}
+        setSupportMultipleWindows={false}
+        // Long books scroll far; keep the whole document resident.
+        androidLayerType="hardware"
+      />
+      {ready ? null : (
+        <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surface }}>
+          <ActivityIndicator color={colors.accent} />
+        </View>
       )}
-    </ScrollView>
+    </View>
   );
 }

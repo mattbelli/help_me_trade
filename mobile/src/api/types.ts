@@ -46,6 +46,8 @@ export interface BrokerSnapshot {
   account_id?: string | null;
   account_label?: string | null;
   is_default?: boolean;
+  /** paper = Alpaca sandbox; real = Schwab funded (never blended). */
+  money_type?: 'paper' | 'real';
 }
 
 export interface Snapshot {
@@ -86,6 +88,23 @@ export interface DayPnl {
   day_pnl: number;
   has_activity: boolean;
   scope_fallback: boolean;
+  avg_approx?: boolean;
+  cash_flow_fallback?: boolean;
+}
+
+export interface DailyPnl {
+  date: string;
+  net_amount: string;
+  realized?: string | null;
+  realized_avg?: string | null;
+  avg_approx?: boolean;
+  event_count: number;
+}
+
+/** Same daily attribution used by the web trading calendar. */
+export interface PerformanceDashboard {
+  daily_realized: DailyPnl[];
+  scope_fallback?: boolean;
 }
 
 export type PortfolioRange = '1D' | '3D' | '1W' | '1M' | '1Y' | 'ALL';
@@ -416,4 +435,106 @@ export interface WebCustomTheme {
     chartAccent?: string;
     chartBg?: string;
   };
+}
+
+/** Real funded Schwab account (read-only) — from GET /api/schwab/accounts. */
+export interface SchwabPosition {
+  symbol: string;
+  asset_type: string;
+  qty: number;
+  market_value: number;
+  avg_price: number;
+  current_price: number;
+  unrealized_pl: number;
+  day_pl: number;
+}
+
+export interface SchwabAccount {
+  id: string;
+  last4: string;
+  label: string;
+  account_type: string;
+  is_day_trader: boolean;
+  liquidation_value: number;
+  cash: number;
+  long_market_value: number;
+  day_pl: number;
+  unrealized_pl: number;
+  positions: SchwabPosition[];
+}
+
+export interface SchwabAccountsResult {
+  authenticated: boolean;
+  fetched_at?: number;
+  stale?: boolean;
+  error?: string;
+  message?: string;
+  accounts: SchwabAccount[];
+  totals: {
+    liquidation_value?: number;
+    cash?: number;
+    long_market_value?: number;
+    day_pl?: number;
+    unrealized_pl?: number;
+    account_count?: number;
+  };
+}
+
+export interface SchwabEquityCurve {
+  authenticated: boolean;
+  current_liquidation?: number;
+  source?: 'schwab_snapshots';
+  stale?: boolean;
+  history_start?: string | null;
+  history_end?: string | null;
+  points: { date: string; equity: number }[];
+}
+
+/** OPRA unusual-activity print — perception only, never a signal. */
+export type OptionsFlowOrder = 'recent' | 'premium' | 'unusual' | 'conviction';
+
+export interface OptionsFlowEvent {
+  id: string;
+  ts: string;
+  underlying: string;
+  occ_symbol: string | null;
+  right: string | null;
+  strike: number | null;
+  expiry: string | null;
+  dte: number | null;
+  otm_pct: number | null;
+  event_type: string;
+  contracts: number | null;
+  premium_usd: number | null;
+  vol_oi_ratio: number | null;
+  vol_zscore: number | null;
+  direction: 'buy_side' | 'sell_side' | 'undetermined';
+  direction_basis: string;
+  /** Corpus midpoint rule beside DIR-1 — annotation, not a confirmed aggressor. */
+  mid_side?: 'buy' | 'sell' | 'unclassified' | 'wide_spread' | null;
+  spread_flag: boolean | null;
+  n_prints: number | null;
+  exchanges: string[];
+  reason: string;
+  caveat: string;
+  detail?: Record<string, number> | null;
+  rarity_p?: number | null;
+  rarity_n?: number | null;
+  rarity_sentence?: string | null;
+  /** rarity × tenor × OTM × type, 0-10 display. Perception, not a forecast. */
+  conviction?: number | null;
+  conviction_parts?: {
+    rarity: number;
+    dte: number;
+    otm: number;
+    type: number;
+    ranked: boolean;
+  } | null;
+}
+
+export interface OptionsFlowResult {
+  as_of: string;
+  count: number;
+  events: OptionsFlowEvent[];
+  caveat?: string;
 }

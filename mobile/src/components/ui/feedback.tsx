@@ -19,7 +19,7 @@ import { hairline, radius, spacing, useColors, type Colors } from '@/theme';
 import { Button } from './button';
 import { Text } from './text';
 
-type BadgeTone = 'neutral' | 'accent' | 'positive' | 'negative' | 'warning';
+export type BadgeTone = 'neutral' | 'accent' | 'positive' | 'negative' | 'warning';
 // Built per-call so badge tones follow the active theme after a palette swap.
 function badgeColorsFor(palette: Colors): Record<BadgeTone, { bg: string; fg: string }> {
   return {

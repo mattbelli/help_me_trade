@@ -13,12 +13,16 @@ import {
   getDayPnl,
   getEarningsHistory,
   getHealth,
+  getOptionsFlow,
   getPendingProposals,
+  getPerformanceDashboard,
   getPortfolioHistory,
   getPriceAlerts,
   getRecentAlerts,
   getReport,
   getResearch,
+  getSchwabAccounts,
+  getSchwabEquityCurve,
   getSnapshot,
   getWatchlistMarket,
   getWatchlists,
@@ -32,7 +36,13 @@ import {
   updateStrategy,
   updateWatchlistSymbols,
 } from './endpoints';
-import type { PortfolioRange, WatchlistMarket, WatchlistQuote, WatchlistsState } from './types';
+import type {
+  OptionsFlowOrder,
+  PortfolioRange,
+  WatchlistMarket,
+  WatchlistQuote,
+  WatchlistsState,
+} from './types';
 
 function useAuthenticated(enabled = true) {
   const { token, isLoading } = useAuth();
@@ -84,10 +94,10 @@ export function useSnapshot(opts?: { poll?: boolean }) {
 export function usePortfolioHistory(
   range: PortfolioRange,
   accountId?: string,
-  opts?: { poll?: boolean },
+  opts?: { poll?: boolean; enabled?: boolean },
 ) {
   const poll = opts?.poll ?? false;
-  const { enabled } = useAuthenticated();
+  const { enabled } = useAuthenticated(opts?.enabled ?? true);
 
   const query = useQuery({
     queryKey: ['portfolio-history', accountId ?? 'broker', range],
@@ -101,17 +111,90 @@ export function usePortfolioHistory(
   return query;
 }
 
-export function useDayPnl(accountId: string, opts?: { poll?: boolean }) {
+export function useSchwabAccounts(opts?: { poll?: boolean }) {
   const poll = opts?.poll ?? true;
   const { enabled } = useAuthenticated();
 
   const query = useQuery({
+    queryKey: ['schwab-accounts'],
+    queryFn: () => getSchwabAccounts(),
+    enabled,
+    staleTime: 20_000,
+  });
+  usePollWhile(poll && enabled, query.refetch, 30_000);
+  return query;
+}
+
+export function useSchwabEquityCurve(
+  accountId: string | undefined,
+  range: PortfolioRange,
+  opts?: { poll?: boolean; enabled?: boolean },
+) {
+  const poll = opts?.poll ?? false;
+  const { enabled } = useAuthenticated(opts?.enabled ?? true);
+
+  const query = useQuery({
+    queryKey: ['schwab-equity', accountId ?? 'all_real', range],
+    queryFn: () => getSchwabEquityCurve(accountId, range),
+    enabled,
+    staleTime: 60_000,
+  });
+  usePollWhile(poll && enabled, query.refetch, 60_000);
+  return query;
+}
+
+export function useDayPnl(
+  accountId: string,
+  opts?: { poll?: boolean; enabled?: boolean },
+) {
+  const poll = opts?.poll ?? true;
+  const { enabled } = useAuthenticated(opts?.enabled ?? true);
+
+  const query = useQuery({
     queryKey: ['day-pnl', accountId],
     queryFn: () => getDayPnl(accountId),
-    enabled,
+    enabled: enabled && Boolean(accountId),
     staleTime: 4_000,
   });
-  usePollWhile(poll && enabled, query.refetch);
+  usePollWhile(poll && enabled && Boolean(accountId), query.refetch);
+  return query;
+}
+
+export function usePerformanceDashboard(
+  accountId: string,
+  fromDate: string | undefined,
+  toDate: string,
+  opts: { poll: boolean; enabled?: boolean },
+) {
+  const { enabled } = useAuthenticated(opts.enabled ?? true);
+  const query = useQuery({
+    queryKey: ['performance', accountId, fromDate ?? 'all', toDate],
+    queryFn: () => getPerformanceDashboard(accountId, fromDate, toDate),
+    enabled,
+    staleTime: 20_000,
+  });
+  usePollWhile(opts.poll && enabled, query.refetch, 30_000);
+  return query;
+}
+
+export function useOptionsFlow(
+  symbol: string,
+  order: OptionsFlowOrder,
+  opts?: { poll?: boolean; enabled?: boolean; limit?: number },
+) {
+  const poll = opts?.poll ?? true;
+  const limit = opts?.limit ?? 100;
+  const { enabled } = useAuthenticated(opts?.enabled ?? true);
+  const sym = symbol.trim().toUpperCase();
+
+  const query = useQuery({
+    queryKey: ['options-flow', sym, order, limit],
+    queryFn: () => getOptionsFlow({ symbol: sym, order, limit }),
+    enabled: enabled && Boolean(sym),
+    staleTime: 3_000,
+  });
+  // 5s matches the web flow widget — local SQLite, cheap.
+  usePollWhile(poll && enabled && Boolean(sym), query.refetch, 5_000);
   return query;
 }
 
