@@ -641,7 +641,9 @@ async def execute_rebalance(
     deployed = Decimal(0)
     run_total = Decimal(0)
     max_run_notional = Decimal(str(trading_config()["max_rebalance_run_notional_usd"]))
-    skipped_legs = 0
+    skipped_no_price = 0
+    skipped_not_fractionable = 0
+    skipped_cap = 0
 
     for leg in sells:
         symbol = str(leg["symbol"]).strip().upper()
@@ -702,7 +704,7 @@ async def execute_rebalance(
         qty = Decimal(str(leg["qty"]))
         price = _latest_close(symbol, db_path=db_path)
         if price is None:
-            skipped_legs += 1
+            skipped_no_price += 1
             logger.warning(
                 "Momentum rebalance buy skipped for %s — no price (leg not submitted)",
                 symbol,
@@ -710,18 +712,18 @@ async def execute_rebalance(
             continue
         leg_notional = qty * price
         if run_total + leg_notional > max_run_notional:
-            skipped_legs = len(buys) - leg_idx
+            skipped_cap = len(buys) - leg_idx
             logger.warning(
                 "Momentum rebalance run notional cap hit at %s — stopping (%s legs skipped)",
                 symbol,
-                skipped_legs,
+                skipped_cap,
             )
             try:
                 await notify(
                     kind="risk_block",
                     title="Rebalance run notional cap reached",
                     body=(
-                        f"Stopped after {nb} buys; {skipped_legs} leg(s) skipped "
+                        f"Stopped after {nb} buys; {skipped_cap} leg(s) skipped "
                         f"(cap {max_run_notional} USD)"
                     ),
                     severity="critical",
@@ -763,7 +765,7 @@ async def execute_rebalance(
                 # Not fractionable and the per-name budget buys less than one
                 # share — no executable order exists, so skip the leg (never let
                 # it hold the whole run 'executing' until the abandon timeout).
-                skipped_legs += 1
+                skipped_not_fractionable += 1
                 logger.warning(
                     "Momentum rebalance buy skipped for %s — not fractionable and "
                     "the per-name budget buys less than one whole share",
@@ -827,7 +829,17 @@ async def execute_rebalance(
 
     nh = len(target_syms)
     mode = trading_config()["execution_mode"]
-    skipped_note = f", {skipped_legs} leg(s) skipped" if skipped_legs else ""
+    skip_notes = []
+    if skipped_no_price:
+        skip_notes.append(f"{skipped_no_price} leg(s) skipped (no price)")
+    if skipped_not_fractionable:
+        skip_notes.append(
+            f"{skipped_not_fractionable} leg(s) skipped (not fractionable, "
+            "under one share)"
+        )
+    if skipped_cap:
+        skip_notes.append(f"{skipped_cap} leg(s) skipped (run notional cap)")
+    skipped_note = "".join(f", {note}" for note in skip_notes)
     reconciled_note = (
         f", {reconciled} stale row(s) reconciled" if reconciled else ""
     )
