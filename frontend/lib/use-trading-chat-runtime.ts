@@ -42,6 +42,18 @@ function useChatThreadRuntime(): AssistantRuntime {
     () =>
       new AssistantChatTransport({
         api: "/api/chat",
+        headers: () => {
+          const out: Record<string, string> = {};
+          const apiToken = (process.env.NEXT_PUBLIC_API_TOKEN ?? "").trim();
+          if (apiToken) out["X-API-Token"] = apiToken;
+          if (typeof window !== "undefined") {
+            const adminToken = (
+              sessionStorage.getItem("hmt-admin-token") ?? ""
+            ).trim();
+            if (adminToken) out["X-Admin-Token"] = adminToken;
+          }
+          return out;
+        },
         body: () => ({
           mode: "saved",
           model: settingsRef.current.model || undefined,

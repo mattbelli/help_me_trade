@@ -16,9 +16,9 @@
 # copy ever). Failure pings the ntfy dead-man topic; success stamps last_success.
 set -uo pipefail
 
-SRC="/home/mbelli/dev/help_me_trade"
-DST="/mnt/backup/hmt-backups"
-NTFY_TOPIC="${NTFY_TOPIC:-hmt-deadman-0033ce1c5edb753f9932}"
+SRC="${HMT_SRC_DIR:-/home/mbelli/dev/help_me_trade}"
+DST="${HMT_EXT_DST:-/mnt/backup/hmt-backups}"
+NTFY_URL="${NTFY_URL:-https://ntfy.sh}"
 # Re-downloadable research corpora: huge, and a vendor can hand them back. Deferred
 # to Sundays purely to save drive space -- never the ledger.
 WEEKLY_DBS="flow_corpus oi_walls"
@@ -31,12 +31,48 @@ RAW_TAPE_MIN_BYTES=$((1024 * 1024 * 1024))
 TODAY="$(date -u +%Y%m%d)"
 LOG_DIR="$DST/logs"
 
+_read_env_var() {
+  local file="$1" key="$2" line val
+  [ -r "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ""|\#*) continue ;;
+      "export ${key}="*) val="${line#export ${key}=}" ;;
+      "${key}="*) val="${line#${key}=}" ;;
+      *) continue ;;
+    esac
+    case "$val" in
+      \"*\") val="${val#\"}"; val="${val%\"}" ;;
+      \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+    printf '%s' "$val"
+    return 0
+  done < "$file"
+}
+
+if [ -z "${NTFY_TOPIC:-}" ]; then
+  NTFY_TOPIC="$(_read_env_var "$SRC/.env" "NTFY_TOPIC")"
+fi
+
+notify_ntfy() {
+  local title="$1" body="$2"
+  if [ -z "${NTFY_TOPIC:-}" ]; then
+    echo "WARN: NTFY_TOPIC unset — skipping ntfy push (${title})" >&2
+    return 0
+  fi
+  curl -fsS -m 15 -H "Title: ${title}" -H "Priority: high" \
+    -d "${body}" "${NTFY_URL%/}/${NTFY_TOPIC}" >/dev/null 2>&1 || true
+}
+
 fail() {
   echo "FATAL: $1"
-  curl -fsS -m 10 -H "Title: serv external backup FAILED" -d "$1" \
-    "https://ntfy.sh/$NTFY_TOPIC" >/dev/null 2>&1 || true
+  notify_ntfy "serv external backup FAILED" "$1"
   exit 1
 }
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hmt-ext-backup.XXXXXX")" || fail "mktemp failed"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 # The one guard that matters: never write to an unmounted mountpoint (fills the M.2).
 mountpoint -q /mnt/backup || fail "/mnt/backup is not mounted"
@@ -165,22 +201,60 @@ else
 fi
 
 # --- 3. Config + secrets + agent memory: dated tarball, keep 30 --------------------
-tarball="$DST/config/config.$TODAY.tar.gz"
-crontab -l > /tmp/crontab.dump 2>/dev/null || true
+crontab_file="$TMP_DIR/crontab.dump"
+crontab -l > "$crontab_file" 2>/dev/null || : > "$crontab_file"
 # agent memories only, not the (large) session transcripts beside them
-mem_dirs=$(cd "$HOME" && ls -d .claude/projects/*/memory 2>/dev/null)
-tar -czf "$tarball.part" \
-  -C / etc/fstab \
-  -C "$SRC" .env \
-  -C /tmp crontab.dump \
-  -C "$HOME" .config/systemd/user .config/rclone $mem_dirs 2>/dev/null
-if [ -s "$tarball.part" ]; then
-  mv "$tarball.part" "$tarball"
-  ls -1 "$DST/config"/config.*.tar.gz 2>/dev/null | sort | head -n -30 | xargs -r rm -f
+mem_dirs=$(cd "$HOME" && ls -d .claude/projects/*/memory 2>/dev/null || true)
+
+tar_args=()
+[ -e /etc/fstab ] && tar_args+=(-C / etc/fstab)
+[ -e "$crontab_file" ] && tar_args+=(-C "$TMP_DIR" crontab.dump)
+[ -e "$HOME/.config/systemd/user" ] && tar_args+=(-C "$HOME" .config/systemd/user)
+for md in $mem_dirs; do
+  [ -e "$HOME/$md" ] && tar_args+=(-C "$HOME" "$md")
+done
+
+if [ -n "${BACKUP_AGE_RECIPIENT:-}" ]; then
+  [ -e "$SRC/.env" ] && tar_args+=(-C "$SRC" .env)
+  [ -e "$HOME/.config/rclone" ] && tar_args+=(-C "$HOME" .config/rclone)
+  tarball="$DST/config/config.$TODAY.tar.gz.age"
+  if ! command -v age >/dev/null 2>&1; then
+    echo "ERROR: BACKUP_AGE_RECIPIENT set but 'age' binary not found — refusing plaintext secrets backup" >&2
+    errors=$((errors + 1))
+  elif [ "${#tar_args[@]}" -gt 0 ] \
+    && tar -czf - "${tar_args[@]}" 2>/dev/null | age -r "$BACKUP_AGE_RECIPIENT" -o "$tarball.part" \
+    && [ -s "$tarball.part" ]; then
+    mv "$tarball.part" "$tarball"
+    ls -1 "$DST/config"/config.*.tar.gz.age 2>/dev/null | sort | head -n -30 | xargs -r rm -f
+  else
+    rm -f "$tarball.part"; echo "ERROR: encrypted config archive (age) failed"; errors=$((errors + 1))
+  fi
+elif [ -n "${BACKUP_PASSPHRASE:-}" ]; then
+  [ -e "$SRC/.env" ] && tar_args+=(-C "$SRC" .env)
+  [ -e "$HOME/.config/rclone" ] && tar_args+=(-C "$HOME" .config/rclone)
+  tarball="$DST/config/config.$TODAY.tar.gz.enc"
+  export BACKUP_PASSPHRASE
+  if [ "${#tar_args[@]}" -gt 0 ] \
+    && tar -czf - "${tar_args[@]}" 2>/dev/null \
+      | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:BACKUP_PASSPHRASE -out "$tarball.part" \
+    && [ -s "$tarball.part" ]; then
+    mv "$tarball.part" "$tarball"
+    ls -1 "$DST/config"/config.*.tar.gz.enc 2>/dev/null | sort | head -n -30 | xargs -r rm -f
+  else
+    rm -f "$tarball.part"; echo "ERROR: encrypted config archive (openssl) failed"; errors=$((errors + 1))
+  fi
 else
-  rm -f "$tarball.part"; echo "ERROR: config tarball empty"; errors=$((errors + 1))
+  echo "WARN: neither BACKUP_AGE_RECIPIENT nor BACKUP_PASSPHRASE is set — skipping plaintext .env and ~/.config/rclone on NTFS" >&2
+  tarball="$DST/config/config.$TODAY.tar.gz"
+  if [ "${#tar_args[@]}" -gt 0 ] \
+    && tar -czf "$tarball.part" "${tar_args[@]}" 2>/dev/null \
+    && [ -s "$tarball.part" ]; then
+    mv "$tarball.part" "$tarball"
+    ls -1 "$DST/config"/config.*.tar.gz 2>/dev/null | sort | head -n -30 | xargs -r rm -f
+  else
+    rm -f "$tarball.part"; echo "ERROR: non-secret config tarball empty"; errors=$((errors + 1))
+  fi
 fi
-rm -f /tmp/crontab.dump
 
 # --- 4. Cross-job canary: is the OFF-SITE push still alive? -------------------------
 # The mattpc pull died on 2026-08-18 simply by not running, and nothing noticed for
@@ -192,9 +266,8 @@ if [ -f "$offsite_stamp" ]; then
   age_h=$(( ( $(date -u +%s) - $(date -u -r "$offsite_stamp" +%s) ) / 3600 ))
   if [ "$age_h" -gt 36 ]; then
     echo "WARN: off-site ledger push is ${age_h}h stale"
-    curl -fsS -m 15 -H "Title: off-site ledger push is ${age_h}h stale" -H "Priority: high" \
-      -d "last_offsite has not moved in ${age_h}h — the only copy that leaves serv is dead" \
-      "https://ntfy.sh/$NTFY_TOPIC" >/dev/null 2>&1 || true
+    notify_ntfy "off-site ledger push is ${age_h}h stale" \
+      "last_offsite has not moved in ${age_h}h — the only copy that leaves serv is dead"
   fi
 else
   echo "WARN: $offsite_stamp missing — off-site push has never succeeded"

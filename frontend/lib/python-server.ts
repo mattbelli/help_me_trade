@@ -26,9 +26,18 @@ export async function pythonFetch(
   return fetch(url, { ...init, headers, cache: "no-store" });
 }
 
-export async function proxyPythonChat(body: unknown): Promise<Response> {
+export async function proxyPythonChat(
+  body: unknown,
+  adminToken?: string,
+): Promise<Response> {
+  const headers: Record<string, string> = {};
+  const trimmedAdmin = adminToken?.trim();
+  if (trimmedAdmin) {
+    headers["X-Admin-Token"] = trimmedAdmin;
+  }
   const res = await pythonFetch("/api/chat", {
     method: "POST",
+    headers,
     body: JSON.stringify(body),
   });
   if (!res.ok) {

@@ -34,7 +34,7 @@
 # still read back as "never checked" until a real run verifies them.
 #
 # CRONTAB (mbelli):
-#   10 7 * * * NTFY_TOPIC=hmt-deadman-0033ce1c5edb753f9932 /home/mbelli/dev/help_me_trade/tools/edgar_nightly_refresh.sh >> /home/mbelli/dev/help_me_trade/data/research/edgar_refresh.log 2>&1
+#   10 7 * * * NTFY_TOPIC=REPLACE_WITH_SECRET_NTFY_TOPIC /home/mbelli/dev/help_me_trade/tools/edgar_nightly_refresh.sh >> /home/mbelli/dev/help_me_trade/data/research/edgar_refresh.log 2>&1
 #
 # 07:10 UTC = 03:10 ET (EDT) / 02:10 ET (EST): overnight, hours before the open.
 # The slot is set from the snapshot's own header, not a guess — measured
@@ -62,12 +62,38 @@ cd "$ROOT"
 NTFY_URL="${NTFY_URL:-https://ntfy.sh}"
 STALE_DAYS="${STALE_DAYS:-3}"
 
+_read_env_var() {
+  local file="$1" key="$2" line val
+  [ -r "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ""|\#*) continue ;;
+      "export ${key}="*) val="${line#export ${key}=}" ;;
+      "${key}="*) val="${line#${key}=}" ;;
+      *) continue ;;
+    esac
+    case "$val" in
+      \"*\") val="${val#\"}"; val="${val%\"}" ;;
+      \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+    printf '%s' "$val"
+    return 0
+  done < "$file"
+}
+
+if [[ -z "${NTFY_TOPIC:-}" ]]; then
+  NTFY_TOPIC="$(_read_env_var "$ROOT/.env" "NTFY_TOPIC")"
+fi
+
 escalate() {
   echo "$1" >&2
   if [[ -n "${NTFY_TOPIC:-}" ]]; then
-    curl -fsS -H "Title: EDGAR companyfacts refresh" -H "Priority: high" -H "Tags: warning" \
+    curl -fsS -m 15 -H "Title: EDGAR companyfacts refresh" -H "Priority: high" -H "Tags: warning" \
       -d "$1" "${NTFY_URL%/}/${NTFY_TOPIC}" >/dev/null \
-      || echo "edgar_nightly_refresh: ntfy POST to '$NTFY_TOPIC' failed" >&2
+      || echo "edgar_nightly_refresh: ntfy POST failed" >&2
+  else
+    echo "edgar_nightly_refresh: WARN: NTFY_TOPIC unset — skipping ntfy push" >&2
   fi
 }
 

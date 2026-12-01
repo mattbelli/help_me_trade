@@ -20,6 +20,13 @@ def auth_token(monkeypatch: pytest.MonkeyPatch) -> str:
     return token
 
 
+@pytest.fixture
+def admin_token(monkeypatch: pytest.MonkeyPatch) -> str:
+    token = "test-admin-token"
+    monkeypatch.setattr("api.auth.ADMIN_TOKEN", token)
+    return token
+
+
 def _migrated_db(tmp_path: Path) -> Path:
     from db.order_executions import init_execution_tables
     from db.paper_orders import init_paper_order_tables
@@ -56,7 +63,10 @@ def _read_only_account(db: Path) -> str:
 
 @pytest.fixture
 def strategy_api_client(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_token: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    auth_token: str,
+    admin_token: str,
 ) -> TestClient:
     db = _migrated_db(tmp_path)
     from db import base as db_base
@@ -66,7 +76,7 @@ def strategy_api_client(
     from api.main import app
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        client.headers.update({"X-API-Token": auth_token})
+        client.headers.update({"X-API-Token": admin_token})
         yield client
 
 
@@ -223,7 +233,10 @@ def test_put_round_trips_universe(strategy_api_client: TestClient) -> None:
 
 
 def test_put_rejects_invalid_account(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_token: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    auth_token: str,
+    admin_token: str,
 ) -> None:
     db = _migrated_db(tmp_path)
     readonly_id = _read_only_account(db)
@@ -234,13 +247,48 @@ def test_put_rejects_invalid_account(
     from api.main import app
 
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        client.headers.update({"X-API-Token": auth_token})
+        client.headers.update({"X-API-Token": admin_token})
         response = client.put(
             "/api/strategies/dip_buy",
             json={"account_id": readonly_id},
         )
     assert response.status_code == 400
     assert "execution-capable" in response.json()["detail"]
+
+
+def test_put_strategy_requires_admin_token(
+    strategy_api_client: TestClient,
+    auth_token: str,
+    admin_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Shared API token must be rejected with 403.
+    resp = strategy_api_client.put(
+        "/api/strategies/dip_buy",
+        headers={"X-API-Token": auth_token},
+        json={"enabled": True},
+    )
+    assert resp.status_code == 403
+    assert "admin token required" in resp.json()["detail"]
+
+    # Admin token succeeds.
+    ok = strategy_api_client.put(
+        "/api/strategies/dip_buy",
+        headers={"X-API-Token": admin_token},
+        json={"enabled": True},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["strategy"]["enabled"] is True
+
+    # With ADMIN_TOKEN unset, mutation fails closed with 403.
+    monkeypatch.setattr("api.auth.ADMIN_TOKEN", "")
+    unset = strategy_api_client.put(
+        "/api/strategies/dip_buy",
+        headers={"X-API-Token": auth_token},
+        json={"enabled": False},
+    )
+    assert unset.status_code == 403
+    assert "admin token not configured" in unset.json()["detail"]
 
 
 def test_portfolio_strategy_rejects_shared_account(strategy_api_client: TestClient) -> None:

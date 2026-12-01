@@ -49,6 +49,7 @@ from ai.llm.factory import get_llm
 from db.chat_approvals import (
     CLAIMED,
     CONSUMED,
+    EXPIRED,
     MISMATCH,
     claim_approval,
     record_approval_request,
@@ -68,6 +69,10 @@ _CLAIM_DENIAL_TEXT = {
     ),
     CONSUMED: (
         "This approval was already used once — nothing was executed again."
+    ),
+    EXPIRED: (
+        "This approval card expired — nothing was executed. "
+        "Please ask again to get a fresh card."
     ),
     # UNKNOWN and anything unexpected: deny-by-default wording.
     "default": (
@@ -123,6 +128,7 @@ async def run_web_chat_stream(
     model: str | None = None,
     enabled_tools: set[str] | None = None,
     inject_memories: bool = True,
+    is_admin: bool = False,
     result: ChatRunResult,
 ) -> AsyncIterator[str]:
     """Yield AI-SDK UIMessageStream SSE lines for one web chat turn."""
@@ -140,7 +146,14 @@ async def run_web_chat_stream(
         pending = _find_pending_approval(messages)
         if pending is not None:
             async for chunk in _resume_after_approval(
-                stream, messages, pending, parts, text_acc, model, enabled_tools
+                stream,
+                messages,
+                pending,
+                parts,
+                text_acc,
+                model,
+                enabled_tools,
+                is_admin=is_admin,
             ):
                 yield chunk
         else:
@@ -208,6 +221,8 @@ async def _resume_after_approval(
     text_acc: list[str],
     model: str | None,
     enabled_tools: set[str] | None,
+    *,
+    is_admin: bool = False,
 ) -> AsyncIterator[str]:
     tool_name = pending["tool_name"]
     tool_call_id = pending["tool_call_id"]
@@ -217,6 +232,35 @@ async def _resume_after_approval(
     reason = pending["reason"]
 
     call = ToolCall(id=tool_call_id, name=tool_name, arguments=tool_input)
+
+    if approved and tool_name == "propose_order":
+        from api.auth import admin_enabled, auth_enabled
+
+        if (auth_enabled() or admin_enabled()) and not is_admin:
+            logger.warning(
+                "web chat order approval denied (admin token required) call=%s id=%s",
+                tool_call_id,
+                approval_id,
+            )
+            yield stream.tool_output_denied(tool_call_id=tool_call_id)
+            parts.append(
+                {
+                    "type": f"tool-{tool_name}",
+                    "toolCallId": tool_call_id,
+                    "state": "output-denied",
+                    "input": tool_input,
+                    "approval": {"id": approval_id, "approved": True},
+                }
+            )
+            for line in _emit_text(
+                stream,
+                parts,
+                text_acc,
+                "Admin token required to approve orders from web chat — "
+                "enter it in Settings → Execution / Risk",
+            ):
+                yield line
+            return
 
     # Single-consume ledger claim: BOTH verdicts consume the row (a rejected
     # card must not be approvable later by replaying it with approved=true).

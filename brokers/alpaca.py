@@ -105,7 +105,11 @@ _LATEST_MAX_PAGES = 1
 
 from brokers.alpaca_tier import data_tier, effective_alpaca_feed
 from brokers.errors import BrokerError, NotFoundError
-from config.settings import alpaca_config, normalize_alpaca_data_feed
+from config.settings import (
+    alpaca_config,
+    is_alpaca_paper_url,
+    normalize_alpaca_data_feed,
+)
 
 
 @dataclass(frozen=True)
@@ -215,7 +219,7 @@ class AlpacaAdapter:
     @property
     def is_paper_endpoint(self) -> bool:
         """True when this adapter's trading API base URL is Alpaca paper."""
-        return "paper-api" in self._base_url
+        return is_alpaca_paper_url(self._base_url)
 
     @classmethod
     def from_env(cls) -> AlpacaAdapter:

@@ -76,7 +76,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any, NamedTuple
 
 from signals.black76 import greeks, implied_forward, implied_vol
@@ -113,11 +113,42 @@ _FLIP_GRID = 24
 _FLIP_TOL_POINTS = 0.5
 _FLIP_MAX_ITERS = 40
 
+# Refuse to price live chains against an expired OI snapshot: if the OPRA OI
+# feed stalls for more than 5 NYSE trading days, pricing live quotes against
+# stale positioning invents phantom gamma walls.
+MAX_OI_STALE_TRADING_DAYS = 5
+
 # Recompute at most every two minutes. The board is ~21k contracts and one full
 # evaluation is ~27ms, but the fetch is 2.3s and the inputs move on a quote's
 # timescale, not a tool call's — three questions in a row should cost one fetch.
 _CACHE_TTL_SECONDS = 120
 _CACHE: dict[str, tuple[float, "Board"]] = {}
+_LAST_UNAVAILABLE_REASON: dict[str, dict[str, Any]] = {}
+
+
+def last_unavailable_reason(index: str = "SPX") -> dict[str, Any] | None:
+    """Structured reason the last ``build_board`` call for ``index`` returned None."""
+    reason = _LAST_UNAVAILABLE_REASON.get(index)
+    return dict(reason) if reason is not None else None
+
+
+def _oi_age_trading_days(oi_as_of: str, as_of_date: date) -> int | None:
+    """Count NYSE trading days in (oi_as_of, as_of_date], or None if unparseable."""
+    from trading.market_calendar import is_trading_day
+
+    try:
+        oi_date = date.fromisoformat(oi_as_of)
+    except (TypeError, ValueError):
+        return None
+    if as_of_date <= oi_date:
+        return 0
+    count = 0
+    cur = oi_date + timedelta(days=1)
+    while cur <= as_of_date:
+        if is_trading_day(cur):
+            count += 1
+        cur += timedelta(days=1)
+    return count
 
 
 class Leg(NamedTuple):
@@ -167,12 +198,17 @@ def _mid(snapshot: dict[str, Any]) -> float | None:
 
 
 def build_board(
-    *, index: str = "SPX", broker: Any = None, now_et: datetime | None = None
+    *,
+    index: str = "SPX",
+    broker: Any = None,
+    now_et: datetime | None = None,
+    max_oi_stale_trading_days: int = MAX_OI_STALE_TRADING_DAYS,
 ) -> Board | None:
     """Fetch both index chains, join standing OI, invert IV, return the priced board.
 
-    None when the OI store or the chain is unavailable — a missing input must read
-    as "no answer", never as a board that happens to sum to zero.
+    None when the OI store is missing or older than ``max_oi_stale_trading_days``
+    NYSE trading days, or when the chain is unavailable — a missing or stale
+    input must read as "no answer", never as phantom live gamma.
     """
     from brokers.options_chain import _discount_factor, _time_to_expiry_years
     from db.oi_walls import oi_board
@@ -183,8 +219,34 @@ def build_board(
     today = now_et.date()
 
     spec = INDEXES[index]
+    _LAST_UNAVAILABLE_REASON.pop(index, None)
     oi_as_of, oi_map = oi_board(source=spec["oi_source"], roots=spec["roots"])
     if not oi_as_of or not oi_map:
+        _LAST_UNAVAILABLE_REASON[index] = {
+            "reason": "oi_unavailable",
+            "index": index,
+            "detail": "OPRA OI store missing or empty",
+        }
+        return None
+
+    oi_age_td = _oi_age_trading_days(oi_as_of, today)
+    if oi_age_td is None or oi_age_td > max_oi_stale_trading_days:
+        logger.warning(
+            "Refusing to build %s GEX board: OI snapshot %s is stale "
+            "(%s trading days old > %d)",
+            index,
+            oi_as_of,
+            oi_age_td,
+            max_oi_stale_trading_days,
+        )
+        _LAST_UNAVAILABLE_REASON[index] = {
+            "reason": "oi_stale",
+            "index": index,
+            "oi_as_of": oi_as_of,
+            "as_of_date": today.isoformat(),
+            "oi_age_trading_days": oi_age_td,
+            "max_oi_stale_trading_days": max_oi_stale_trading_days,
+        }
         return None
 
     if broker is None:

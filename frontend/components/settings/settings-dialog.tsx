@@ -205,10 +205,7 @@ export function SettingsDialog({ collapsed = false }: Props) {
     setMessage(null);
     try {
       const patch = buildSettingsPatch(section, draft);
-      const saved = await saveSettings(
-        patch,
-        section === "execution" ? adminToken : undefined,
-      );
+      const saved = await saveSettings(patch, adminToken || undefined);
       setDraft({
         ...saved,
         ai: normalizeAiSettings(saved.ai),

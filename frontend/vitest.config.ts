@@ -6,6 +6,7 @@ import path from "node:path";
 export default defineConfig({
   test: {
     include: [
+      "app/api/chat/route.test.ts",
       "lib/chart-engine/**/*.test.ts",
       "lib/bars-cache-persist.test.ts",
       "lib/workspace/watchlist-sort.test.ts",

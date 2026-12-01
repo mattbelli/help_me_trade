@@ -1,5 +1,5 @@
 {
- "updated_at": "2026-11-05",
+ "updated_at": "2026-12-01",
  "lanes": [
   "inbox",
   "founder",
@@ -9,6 +9,17 @@
   "done"
  ],
  "cards": [
+  {
+   "num": 353,
+   "id": "audit-tier1-security-hardening",
+   "title": "Audit Round 1: Tier 1 security lockdown, fail-open breaker fix & active cron/GEX guards",
+   "lane": "done",
+   "type": "bug",
+   "priority": "high",
+   "owner": "agent",
+   "updated_at": "2026-12-01",
+   "notes": "2026-12-01: Closed zero-auth Next /api/chat proxy + web-chat propose_order admin gate + 15m approval TTL; admin-gated PUT /api/strategies, sensitive PUT /api/settings sections, and /api/debug/threads; fixed fail-open kill-switch/entries-halt cache + NaN/inf risk-limit validation; strict urlparse is_alpaca_paper_url; CSP + http(s) allowlist on research HTML; scoped tools/book_session.sh Read/Write + untrusted-data framing; refused >5td stale OI in gamma_exposure + DST ET gates + NYSE holiday deadman; scrubbed hardcoded ntfy topic & hardened backup scripts. Verified: ruff clean, 673 pytest + 106 vitest + tsc green."
+  },
   {
    "num": 352,
    "id": "news-benzinga-rest-lane",

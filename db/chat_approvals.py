@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,21 @@ CLAIMED = "claimed"
 UNKNOWN = "unknown"
 MISMATCH = "mismatch"
 CONSUMED = "consumed"
+EXPIRED = "expired"
+
+DEFAULT_APPROVAL_TTL_SECONDS = 900
+
+
+def _parse_utc(ts: str | None) -> datetime | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt
 
 
 def canonical_input_hash(tool_input: dict[str, Any]) -> str:
@@ -40,8 +56,9 @@ def canonical_input_hash(tool_input: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def init_chat_approvals(db_path: Path = DEFAULT_DB_PATH) -> None:
-    with _connect(db_path) as conn:
+def init_chat_approvals(db_path: Path | None = None) -> None:
+    target = DEFAULT_DB_PATH if db_path is None else db_path
+    with _connect(target) as conn:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS chat_approvals (
@@ -50,10 +67,19 @@ def init_chat_approvals(db_path: Path = DEFAULT_DB_PATH) -> None:
                 tool_name TEXT NOT NULL,
                 input_hash TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                consumed_at TEXT
+                consumed_at TEXT,
+                status TEXT NOT NULL DEFAULT 'pending'
             );
             """
         )
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(chat_approvals)").fetchall()
+        }
+        if "status" not in cols:
+            conn.execute(
+                "ALTER TABLE chat_approvals ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"
+            )
         conn.commit()
 
 
@@ -63,16 +89,17 @@ def record_approval_request(
     tool_call_id: str,
     tool_name: str,
     tool_input: dict[str, Any],
-    db_path: Path = DEFAULT_DB_PATH,
+    db_path: Path | None = None,
 ) -> None:
     """Persist an issued approval card so the resume can be validated later."""
-    init_chat_approvals(db_path)
-    with _connect(db_path) as conn:
+    target = DEFAULT_DB_PATH if db_path is None else db_path
+    init_chat_approvals(target)
+    with _connect(target) as conn:
         conn.execute(
             """
             INSERT INTO chat_approvals (
-                approval_id, tool_call_id, tool_name, input_hash, created_at
-            ) VALUES (?, ?, ?, ?, ?)
+                approval_id, tool_call_id, tool_name, input_hash, created_at, status
+            ) VALUES (?, ?, ?, ?, ?, 'pending')
             """,
             (
                 approval_id,
@@ -91,42 +118,75 @@ def claim_approval(
     tool_call_id: str,
     tool_name: str,
     tool_input: dict[str, Any],
-    db_path: Path = DEFAULT_DB_PATH,
+    ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
+    db_path: Path | None = None,
 ) -> str:
-    """Atomically consume the approval row iff it matches and is unconsumed.
+    """Atomically consume the approval row iff it matches, is unconsumed, and is within TTL.
 
     Returns CLAIMED exactly once per approval (the conditional UPDATE's WHERE
-    binds identity + tool + input-hash + unconsumed, so only one claimer wins —
-    replays, double-taps, and concurrent tabs lose the race). Otherwise returns
-    the reason: UNKNOWN (never issued), MISMATCH (tool or input differs from
-    what the card showed), or CONSUMED (already decided once).
+    binds identity + tool + input-hash + unconsumed + pending status, so only
+    one claimer wins — replays, double-taps, and concurrent tabs lose the race).
+    Otherwise returns the reason: UNKNOWN (never issued), MISMATCH (tool or
+    input differs from what the card showed), EXPIRED (older than ttl_seconds),
+    or CONSUMED (already decided once).
     """
-    init_chat_approvals(db_path)
+    target = DEFAULT_DB_PATH if db_path is None else db_path
+    init_chat_approvals(target)
     input_hash = canonical_input_hash(tool_input)
-    with _connect(db_path) as conn:
+    now_str = _now()
+    now_dt = _parse_utc(now_str) or datetime.now(UTC)
+    with _connect(target) as conn:
+        row = conn.execute(
+            "SELECT tool_call_id, tool_name, input_hash, created_at, consumed_at, status"
+            " FROM chat_approvals WHERE approval_id = ?",
+            (approval_id,),
+        ).fetchone()
+        if row is None:
+            return UNKNOWN
+        if (
+            row["tool_call_id"] != tool_call_id
+            or row["tool_name"] != tool_name
+            or row["input_hash"] != input_hash
+        ):
+            return MISMATCH
+        if row["status"] == EXPIRED:
+            return EXPIRED
+        if row["consumed_at"] is not None:
+            return CONSUMED
+
+        created_dt = _parse_utc(row["created_at"])
+        if created_dt is None or (now_dt - created_dt).total_seconds() > ttl_seconds:
+            cur = conn.execute(
+                """
+                UPDATE chat_approvals SET consumed_at = ?, status = ?
+                WHERE approval_id = ? AND consumed_at IS NULL AND status = 'pending'
+                """,
+                (now_str, EXPIRED, approval_id),
+            )
+            conn.commit()
+            if cur.rowcount == 1:
+                return EXPIRED
+            again = conn.execute(
+                "SELECT status FROM chat_approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+            return EXPIRED if again and again["status"] == EXPIRED else CONSUMED
+
         cur = conn.execute(
             """
-            UPDATE chat_approvals SET consumed_at = ?
+            UPDATE chat_approvals SET consumed_at = ?, status = ?
             WHERE approval_id = ? AND tool_call_id = ? AND tool_name = ?
-              AND input_hash = ? AND consumed_at IS NULL
+              AND input_hash = ? AND consumed_at IS NULL AND status = 'pending'
             """,
-            (_now(), approval_id, tool_call_id, tool_name, input_hash),
+            (now_str, CLAIMED, approval_id, tool_call_id, tool_name, input_hash),
         )
         conn.commit()
         if cur.rowcount == 1:
             return CLAIMED
-        # Losing path: classify for a clear denial message (read-only).
-        row = conn.execute(
-            "SELECT tool_call_id, tool_name, input_hash, consumed_at"
-            " FROM chat_approvals WHERE approval_id = ?",
+        again = conn.execute(
+            "SELECT status FROM chat_approvals WHERE approval_id = ?",
             (approval_id,),
         ).fetchone()
-    if row is None:
-        return UNKNOWN
-    if (
-        row["tool_call_id"] != tool_call_id
-        or row["tool_name"] != tool_name
-        or row["input_hash"] != input_hash
-    ):
-        return MISMATCH
-    return CONSUMED
+        if again and again["status"] == EXPIRED:
+            return EXPIRED
+        return CONSUMED

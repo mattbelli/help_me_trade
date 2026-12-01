@@ -1022,6 +1022,7 @@ def _read_gex(filters: dict[str, Any], *, db_path: Path) -> list[dict[str, Any]]
     from signals.gamma_exposure import (
         cached_board,
         expiry_rows,
+        last_unavailable_reason,
         profile_rows,
         strike_rows,
         summarize,
@@ -1042,8 +1043,20 @@ def _read_gex(filters: dict[str, Any], *, db_path: Path) -> list[dict[str, Any]]
         return [{"error": f"unknown index {index!r}", "indexes": list(INDEXES)}]
     board = cached_board(index=index)
     if board is None:
+        reason = last_unavailable_reason(index)
+        if reason and reason.get("reason") == "oi_stale":
+            return [{
+                "unavailable": True,
+                **reason,
+                "note": (
+                    f"refused to compute live {index} GEX — OPRA OI snapshot "
+                    f"{reason.get('oi_as_of')} is {reason.get('oi_age_trading_days')} "
+                    f"trading days old (limit {reason.get('max_oi_stale_trading_days')})"
+                ),
+            }]
         return [{
             "unavailable": True,
+            **({"reason": reason["reason"]} if reason else {}),
             "note": "no priced board — needs the OPRA OI store (data/oi_walls.db) "
                     "AND a live index chain; either being absent means no answer, "
                     "not a flat one",

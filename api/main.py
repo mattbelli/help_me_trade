@@ -541,8 +541,18 @@ def api_get_settings():
     return mask_settings(load_settings())
 
 
+_ADMIN_SETTINGS_SECTIONS = frozenset(
+    {"trading", "brokers", "ai", "research", "alerts", "primary_broker"}
+)
+
+
 @app.put("/api/settings")
 def api_put_settings(request: Request, patch: dict = Body(...)):
+    if _ADMIN_SETTINGS_SECTIONS.intersection(patch):
+        try:
+            verify_admin_token(request)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     if "trading" in patch:
         trading = patch.get("trading")
         if isinstance(trading, dict) and "kill_switch_active" in trading:
@@ -555,10 +565,6 @@ def api_put_settings(request: Request, patch: dict = Body(...)):
                 {"error": "use /api/entries-halt"},
                 status_code=400,
             )
-        try:
-            verify_admin_token(request)
-        except HTTPException as exc:
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     try:
         updated = apply_settings_patch(patch)
         clear_llm_cache()

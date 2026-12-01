@@ -1182,3 +1182,37 @@ async def test_halt_pauses_momentum_rebalance_entirely(
     assert run.get("status") != "complete"  # deferred, not stamped/abandoned
     fresh = get_strategy("momentum_sp500", db_path=db)
     assert fresh.get("last_rebalanced_month") != month
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("https://paper-api.alpaca.markets", True),
+        ("https://paper-api.alpaca.markets/v2", True),
+        ("https://PAPER-API.ALPACA.MARKETS:443", True),
+        ("https://attacker.tld/paper-api", False),
+        ("http://paper-api.alpaca.markets", False),
+        ("https://paper-api.alpaca.markets.attacker.tld", False),
+        ("https://paper-api.alpaca.markets@attacker.tld", False),
+        ("https://user@paper-api.alpaca.markets", False),
+        ("https://user:pass@paper-api.alpaca.markets", False),
+        ("https://paper-api.alpaca.markets:8443", False),
+        ("https://api.alpaca.markets", False),
+        ("", False),
+    ],
+)
+def test_strict_paper_endpoint_hostname_validation(
+    monkeypatch: pytest.MonkeyPatch, url: str, expected: bool
+) -> None:
+    assert settings_mod.is_alpaca_paper_url(url) is expected
+
+    stub = object.__new__(AlpacaAdapter)
+    stub._base_url = url
+    assert stub.is_paper_endpoint is expected
+
+    monkeypatch.setattr(
+        settings_mod,
+        "alpaca_config",
+        lambda: {"api_base_url": url},
+    )
+    assert settings_mod.is_paper_trading() is expected

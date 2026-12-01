@@ -21,4 +21,4 @@
 # 21:30 UTC = 17:30 EDT (after the cash close AND after the 17:05/17:20 book packs —
 # those packs read live fires from the collector, not this job). Script is calendar-gated
 # via --since-last. Dead-man on failure.
-30 21 * * 1-5 NTFY_TOPIC=hmt-deadman-0033ce1c5edb753f9932 /home/mbelli/dev/help_me_trade/tools/abnormality_nightly.sh >> /home/mbelli/dev/help_me_trade/data/abnormality_nightly.log 2>&1
+30 21 * * 1-5 NTFY_TOPIC=REPLACE_WITH_SECRET_NTFY_TOPIC /home/mbelli/dev/help_me_trade/tools/abnormality_nightly.sh >> /home/mbelli/dev/help_me_trade/data/abnormality_nightly.log 2>&1

@@ -340,10 +340,10 @@ def render_report_html(report: dict[str, Any], *, meta_label: str = "Deep resear
         sid = html.escape(str(s.get("id", "")))
         stitle = html.escape(str(s.get("title", "Source")))
         stype = html.escape(str(s.get("type", "")))
-        url = s.get("url")
+        raw_url = str(s.get("url") or "").strip()
         link = (
-            f'<a href="{html.escape(str(url))}" target="_blank" rel="noopener">{stitle}</a>'
-            if url
+            f'<a href="{html.escape(raw_url, quote=True)}" target="_blank" rel="noopener">{stitle}</a>'
+            if raw_url.lower().startswith(("http://", "https://"))
             else stitle
         )
         sources_html += f"""

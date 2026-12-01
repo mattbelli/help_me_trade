@@ -103,6 +103,24 @@ def preclose_window_open(now_et: datetime) -> bool:
     return PRECLOSE_LEAD_MIN[0] <= lead <= PRECLOSE_LEAD_MIN[1]
 
 
+def et_clock_allows(
+    now_et: datetime,
+    *,
+    at_et_hour: int | None = None,
+    min_et_hour: int | None = None,
+    min_et_minute: int = 0,
+) -> bool:
+    """Return True if ``now_et`` passes optional DST-safe ET clock guards."""
+    if at_et_hour is not None and now_et.hour != at_et_hour:
+        return False
+    if min_et_hour is not None and (now_et.hour, now_et.minute) < (
+        min_et_hour,
+        min_et_minute,
+    ):
+        return False
+    return True
+
+
 def resolve_universe() -> list[str]:
     """Register today's sources into the append-only universe, then return all of it."""
     try:
@@ -276,7 +294,7 @@ def sample_symbol(
     return banded, iv_row, oi_obs, (call_oi, put_oi), None
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--session", help="ET session date (default: today)")
     ap.add_argument("--symbols", help="comma-separated override of the universe")
@@ -293,19 +311,61 @@ def main() -> int:
         action="store_true",
         help="permit a past --session (testing only; the capture is NOT that session)",
     )
-    args = ap.parse_args()
+    ap.add_argument(
+        "--at-et-hour",
+        type=int,
+        default=None,
+        help="only run when current America/New_York hour equals this (0-23); exits 0 otherwise",
+    )
+    ap.add_argument(
+        "--min-et-hour",
+        type=int,
+        default=None,
+        help="only run at or after this ET hour (0-23, paired with --min-et-minute); exits 0 earlier",
+    )
+    ap.add_argument(
+        "--min-et-minute",
+        type=int,
+        default=0,
+        help="ET minute threshold paired with --min-et-hour (0-59)",
+    )
+    args = ap.parse_args(argv)
+
+    if args.at_et_hour is not None and not (0 <= args.at_et_hour <= 23):
+        ap.error("--at-et-hour must be between 0 and 23")
+    if args.min_et_hour is not None and not (0 <= args.min_et_hour <= 23):
+        ap.error("--min-et-hour must be between 0 and 23")
+    if not (0 <= args.min_et_minute <= 59):
+        ap.error("--min-et-minute must be between 0 and 59")
 
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
 
-    today = datetime.now(_ET).date()
+    now_et = datetime.now(_ET)
+    if not args.force and not et_clock_allows(
+        now_et,
+        at_et_hour=args.at_et_hour,
+        min_et_hour=args.min_et_hour,
+        min_et_minute=args.min_et_minute,
+    ):
+        logger.info(
+            "ET clock %02d:%02d outside guard (--at-et-hour=%s --min-et-hour=%s:%02d) — exiting",
+            now_et.hour,
+            now_et.minute,
+            args.at_et_hour,
+            args.min_et_hour,
+            args.min_et_minute,
+        )
+        return 0
+
+    today = now_et.date()
     session = args.session or today.isoformat()
     session_date = date.fromisoformat(session)
     if not is_trading_day(session_date) and not args.force:
         logger.info("%s is not a trading day — nothing to sample", session)
         return 0
-    if args.preclose and not args.force and not preclose_window_open(datetime.now(_ET)):
+    if args.preclose and not args.force and not preclose_window_open(now_et):
         return 0  # the hourly cron firing that isn't the one before the close
     # Snapshots are a LIVE read with no history endpoint, so a past --session does
     # not sample that session — it labels today's quotes with an old date, and the
