@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
@@ -491,6 +492,79 @@ class SchwabMarketData:
                 )
                 return symbol, None
             return symbol, bars
+
+    def get_raw_quotes_sync(self, symbols: list[str]) -> dict[str, dict]:
+        """WAF-gated raw Schwab ``get_quotes`` response keyed by requested symbol."""
+        cleaned = [s.strip() for s in symbols if s and s.strip()]
+        if not cleaned:
+            return {}
+        _waf_gate()
+        response = self._client.get_quotes(sorted(set(cleaned)))
+        _waf_check(response)
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise SchwabError(f"Unexpected get_quotes response type: {type(payload)}")
+        by_upper = {
+            str(k).upper(): v for k, v in payload.items() if isinstance(v, dict)
+        }
+        out: dict[str, dict] = {}
+        for sym in cleaned:
+            data = payload.get(sym)
+            if not isinstance(data, dict):
+                data = by_upper.get(sym.upper())
+            if isinstance(data, dict):
+                out[sym] = data
+        return out
+
+    def get_daily_close_history_sync(self, symbol: str) -> list[tuple[str, float]]:
+        """WAF-gated full daily-close history via ``get_price_history_every_day``.
+
+        Converts each candle's epoch-ms ``datetime`` to ``America/New_York``
+        ``YYYY-MM-DD``, keeps finite ``close > 0.0``, deduplicates by date
+        (last wins), and returns date-sorted ``[(obs_date, close), ...]``.
+        """
+        sym = symbol.strip()
+        if not sym:
+            raise BrokerError("Symbol is required")
+        _waf_gate()
+        response = self._client.get_price_history_every_day(sym)
+        _waf_check(response)
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise SchwabError(f"Unexpected price history response for {sym}")
+        if payload.get("empty"):
+            return []
+        deduped: dict[str, float] = {}
+        for candle in payload.get("candles") or []:
+            if not isinstance(candle, dict):
+                continue
+            raw_ts = candle.get("datetime")
+            raw_close = candle.get("close")
+            if (
+                raw_ts is None
+                or isinstance(raw_ts, bool)
+                or raw_close is None
+                or isinstance(raw_close, bool)
+            ):
+                continue
+            try:
+                epoch_ms = int(raw_ts)
+                close = float(raw_close)
+            except (TypeError, ValueError):
+                continue
+            if epoch_ms <= 0 or not math.isfinite(close) or close <= 0.0:
+                continue
+            try:
+                obs_date = (
+                    datetime.fromtimestamp(epoch_ms / 1000.0, tz=UTC)
+                    .astimezone(_ET)
+                    .date()
+                    .isoformat()
+                )
+            except (OSError, OverflowError, ValueError):
+                continue
+            deduped[obs_date] = close
+        return sorted(deduped.items())
 
     def _fetch_quotes_sync(self, symbols: list[str]) -> dict[str, dict]:
         """Sync inner: call get_quotes, parse regular/extended/quote blocks."""

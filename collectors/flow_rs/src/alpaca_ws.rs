@@ -230,7 +230,8 @@ impl Drop for AbortOnDrop {
 #[allow(clippy::too_many_arguments)]
 fn on_trade(lane: &mut QuoteLane, p: &mut Pairing, gth: &mut Option<GthTape>, batch: &mut Vec<AlpacaPrint>, sym: &str, t: i64, px: f64, size: i64, cond: &str, exch: &str, now: i64) {
     let cents = (px * 100.0).round() as i64;
-    let (shadow, book) = lane.book.on_trade(sym, t, cents, size);
+    let heat_eligible = !crate::print::is_multileg_code(cond) && !crate::print::is_hygiene_code(cond);
+    let (shadow, book) = lane.book.on_trade_with_eligibility(sym, t, cents, size, heat_eligible);
     if !lane.spine {
         p.on_alpaca(sym, t, cents, size, cond, shadow, now);
     } else if lane.hours.contains(t) {
@@ -443,7 +444,7 @@ fn housekeeping(pairing: &Arc<Mutex<Pairing>>, gth: &mut Option<GthTape>, last_s
             }
         }
     }
-    if lane.last_persist.elapsed() >= Duration::from_secs(HEAT_PERSIST_EVERY_SEC) {
+    if in_quote_hours(now) && lane.last_persist.elapsed() >= Duration::from_secs(HEAT_PERSIST_EVERY_SEC) {
         lane.last_persist = tokio::time::Instant::now();
         lane.persist();
     }
@@ -664,6 +665,25 @@ mod tests {
         on_trade(&mut lane, &mut p, &mut gth, &mut batch, sym, et(11, 0), 10.00, 1, "", "C", 0);
         assert_eq!((p.alp_seen, batch.len()), (1, 2));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn on_trade_filters_multileg_and_hygiene_out_of_quote_book_heat() {
+        let mut gth = None;
+        let mut p = Pairing::new();
+        let mut lane = QuoteLane { book: QuoteBook::new(), spine: true, hours: QuoteHours::default(), heat_path: None, shadow_dir: None, last_rerank_ns: 0, last_persist: tokio::time::Instant::now() };
+        let et = |h, mi| New_York.with_ymd_and_hms(2026, 8, 18, h, mi, 0).unwrap().timestamp_nanos_opt().unwrap();
+        let mut batch = Vec::new();
+        // Huge multileg ("f", "s") and hygiene ("C", "A") prints must not heat QuoteBook
+        for (i, cond) in ["f", "s", "C", "A"].iter().enumerate() {
+            on_trade(&mut lane, &mut p, &mut gth, &mut batch, &format!("SPXW260918C0064000{i}"), et(11, 0) + i as i64, 50.0, 1_000, cond, "C", 0);
+        }
+        assert_eq!(lane.book.m.filtered_heat_trades, 4);
+        assert_eq!(lane.book.rerank(et(11, 0)).1.len(), 0);
+        // Eligible print DOES heat and get slotted
+        on_trade(&mut lane, &mut p, &mut gth, &mut batch, "NVDA260918C00150000", et(11, 0) + 10, 5.0, 100, "I", "X", 0);
+        assert_eq!(lane.book.m.filtered_heat_trades, 4);
+        assert_eq!(lane.book.rerank(et(11, 0) + 10).1, vec!["NVDA260918C00150000".to_string()]);
     }
 
     #[test]

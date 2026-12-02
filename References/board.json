@@ -10,6 +10,17 @@
  ],
  "cards": [
   {
+   "num": 359,
+   "id": "round-6-schwab-vol-curve-migration-13-15y-backfi",
+   "title": "Round 6: Schwab vol-curve migration (+ 13-15y backfill) & OPRA 1,000-slot quote budget overhaul",
+   "lane": "done",
+   "type": "bug",
+   "priority": "p1",
+   "owner": "agent",
+   "updated_at": "2026-12-02",
+   "notes": "Replaced Cloudflare-403 Cboe JSON endpoint with single-call batched Schwab get_quotes + get_price_history_every_day backfill (0.0 overlap diff, 13-15.5y depth on VIX9D/VIX6M/VVIX/SKEW) + tools/macro_cboe_cron.sh holiday-guarded wrapper. Overhauled flow_rs 1,000-slot OPRA QuoteBook: filter multileg/hygiene out of heat, sqrt(prem) weighting, 30s dwell / 1.25x evict, time-aware gauge window [09:25,10:05)/[15:25,16:05) ET, per-root (40/80) & index (250/450) caps + midday 0DTE pruning + Pass 4 unused-budget fallback, post-close save via last_heat_ns, and flow.json slot observability."
+  },
+  {
    "num": 358,
    "id": "audit-round-5-option-b-websocket-multiplexer-rus",
    "title": "Audit Round 5 (Option B): WebSocket multiplexer, Rust collector safety & ops/log hygiene",

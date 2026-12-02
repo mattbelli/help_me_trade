@@ -47,24 +47,29 @@ pub struct Print {
     pub likely_spread: bool,
 }
 
+pub const MULTILEG_CODES: &str = "fghijklmnopqrs"; // constants.MULTILEG_CONDITIONS
+
+/// F-1: cancels / late-OOS / extended-hours codes.
+pub fn is_hygiene_code(c: &str) -> bool {
+    matches!(c, "A" | "C" | "E" | "G" | "B" | "D" | "F" | "H" | "v")
+}
+
+/// F-2: MLET + combo codes `fghijklmnopqrs`.
+pub fn is_multileg_code(c: &str) -> bool {
+    c.len() == 1 && MULTILEG_CODES.contains(c)
+}
+
 impl Print {
     pub fn premium(&self) -> f64 {
         self.size as f64 * self.price * 100.0
     }
     /// F-1: cancels / late-OOS / extended-hours codes.
     pub fn hygiene_excluded(&self) -> bool {
-        self.conditions.iter().any(|c| {
-            matches!(
-                c.as_str(),
-                "A" | "C" | "E" | "G" | "B" | "D" | "F" | "H" | "v"
-            )
-        })
+        self.conditions.iter().any(|c| is_hygiene_code(c.as_str()))
     }
     /// F-2: MLET + combo codes `fghijklmnopqrs`.
     pub fn multileg(&self) -> bool {
-        self.conditions
-            .iter()
-            .any(|c| c.len() == 1 && "fghijklmnopqrs".contains(c.as_str()))
+        self.conditions.iter().any(|c| is_multileg_code(c.as_str()))
     }
     pub fn spread_tagged(&self) -> bool {
         self.spread_leg || self.likely_spread
