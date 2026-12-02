@@ -13,7 +13,7 @@ use crate::print::{Dir, Print};
 use crate::rolling::RollingFlow;
 use crate::sweeps::SweepBuffer;
 use anyhow::Result;
-use chrono::{Datelike, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::America::New_York;
 use std::collections::HashMap;
 use std::io::Write;
@@ -69,7 +69,10 @@ pub struct Runner {
 }
 
 fn et_of(secs: i64) -> chrono::DateTime<chrono_tz::Tz> {
-    Utc.timestamp_opt(secs, 0).unwrap().with_timezone(&New_York)
+    Utc.timestamp_opt(secs, 0)
+        .single()
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH)
+        .with_timezone(&New_York)
 }
 
 /// `_minutes_into_session(ts)`: ET minutes since 09:30 for a `...Z` ISO ts.
@@ -527,8 +530,7 @@ impl Runner {
 
 /// The virtual date for `meta_for` at tape time `now`.
 pub fn today_et(now: i64) -> NaiveDate {
-    let d = et_of(now);
-    NaiveDate::from_ymd_opt(d.year(), d.month(), d.day()).unwrap()
+    et_of(now).date_naive()
 }
 
 #[cfg(test)]
@@ -580,5 +582,17 @@ mod tests {
         assert_eq!(rows[2]["bid"], serde_json::Value::Null);
         assert_eq!(r.stats.prints_directed, 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn et_of_and_today_et_handle_out_of_range_timestamps() {
+        let epoch_et = chrono::DateTime::UNIX_EPOCH.with_timezone(&New_York);
+        assert_eq!(et_of(i64::MAX), epoch_et);
+        assert_eq!(et_of(i64::MIN), epoch_et);
+        assert_eq!(today_et(i64::MAX), epoch_et.date_naive());
+        assert_eq!(today_et(i64::MIN), epoch_et.date_naive());
+        // Normal timestamp: 2026-08-18 14:00 UTC == 10:00 ET -> 2026-08-18
+        let valid = Utc.with_ymd_and_hms(2026, 8, 18, 14, 0, 0).unwrap().timestamp();
+        assert_eq!(today_et(valid), NaiveDate::from_ymd_opt(2026, 8, 18).unwrap());
     }
 }

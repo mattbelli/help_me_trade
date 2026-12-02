@@ -142,4 +142,9 @@ async def verify_websocket_auth(websocket: WebSocket) -> bool:
 def path_requires_auth(path: str) -> bool:
     if path == "/health":
         return False
-    return path.startswith("/api/") or path.startswith("/ws/") or path == "/"
+    return (
+        path.startswith("/api/")
+        or path.startswith("/ws/")
+        or path in ("/", "/docs", "/redoc", "/openapi.json")
+        or path.startswith("/docs/")
+    )

@@ -6,34 +6,65 @@
 #
 # Usage: tools/serv-deploy.sh [backend|frontend|both]   (default: both)
 # Note: rebuild the frontend (cd frontend && npm run build) BEFORE restarting it.
-set -uo pipefail
+set -euo pipefail
 
 restart() {
   local svc="$1"
-  local pid
-  pid=$(systemctl show "$svc" -p MainPID --value 2>/dev/null)
+  local pid newpid active i
+  pid=$(systemctl show "$svc" -p MainPID --value 2>/dev/null || true)
   if [[ -z "$pid" || "$pid" == "0" ]]; then
-    echo "[$svc] not running (MainPID=$pid) — skipping"
+    echo "[$svc] not running (MainPID=${pid:-unset}) — skipping" >&2
     return 1
   fi
   echo "[$svc] killing MainPID $pid; systemd will relaunch..."
   kill "$pid"
-  sleep 6
-  local newpid
-  newpid=$(systemctl show "$svc" -p MainPID --value 2>/dev/null)
+
+  newpid="$pid"
+  active=""
+  for ((i = 0; i < 10; i++)); do
+    sleep 1
+    newpid=$(systemctl show "$svc" -p MainPID --value 2>/dev/null || true)
+    active=$(systemctl is-active "$svc" 2>/dev/null || true)
+    if [[ -n "$newpid" && "$newpid" != "0" && "$newpid" != "$pid" && "$active" == "active" ]]; then
+      break
+    fi
+  done
+
   if [[ "$newpid" == "$pid" ]]; then
     # SIGTERM ignored (seen 2026-07-18: uvicorn survived TERM during a loop
     # stall) — a same-PID "success" means the OLD code is still serving.
     echo "[$svc] WARNING: PID unchanged after TERM — escalating to SIGKILL"
-    kill -9 "$pid"
-    sleep 6
-    newpid=$(systemctl show "$svc" -p MainPID --value 2>/dev/null)
-    if [[ "$newpid" == "$pid" ]]; then
-      echo "[$svc] FAILED: still PID $pid after SIGKILL — deploy did NOT land"
-      return 1
-    fi
+    kill -9 "$pid" 2>/dev/null || true
+    for ((i = 0; i < 10; i++)); do
+      sleep 1
+      newpid=$(systemctl show "$svc" -p MainPID --value 2>/dev/null || true)
+      active=$(systemctl is-active "$svc" 2>/dev/null || true)
+      if [[ -n "$newpid" && "$newpid" != "0" && "$newpid" != "$pid" && "$active" == "active" ]]; then
+        break
+      fi
+    done
   fi
-  echo "[$svc] active=$(systemctl is-active "$svc") newMainPID=$newpid (was $pid)"
+
+  newpid=$(systemctl show "$svc" -p MainPID --value 2>/dev/null || true)
+  active=$(systemctl is-active "$svc" 2>/dev/null || true)
+  if [[ "$active" != "active" || -z "$newpid" || "$newpid" == "0" || "$newpid" == "$pid" ]]; then
+    echo "[$svc] FAILED: active=${active:-unknown} newMainPID=${newpid:-unset} (was $pid) — deploy did NOT land" >&2
+    return 1
+  fi
+  echo "[$svc] active=$active newMainPID=$newpid (was $pid)"
+}
+
+wait_backend_health() {
+  local i
+  for ((i = 0; i < 15; i++)); do
+    if curl -fsS --max-time 2 http://127.0.0.1:8000/health >/dev/null 2>&1; then
+      echo "[hmt-backend] health check OK"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "[hmt-backend] FAILED: http://127.0.0.1:8000/health did not become healthy within 15s" >&2
+  return 1
 }
 
 # The collectors ride along with backend deploys — but only if their units
@@ -69,8 +100,8 @@ if [[ "$target" == "frontend" || "$target" == "both" ]]; then
 fi
 
 case "$target" in
-  backend)  restart hmt-backend; restart_collector_if_present ;;
+  backend)  restart hmt-backend; wait_backend_health; restart_collector_if_present ;;
   frontend) restart hmt-frontend ;;
-  both)     restart hmt-backend; restart hmt-frontend; restart_collector_if_present ;;
+  both)     restart hmt-backend; wait_backend_health; restart hmt-frontend; restart_collector_if_present ;;
   *) echo "usage: $0 [backend|frontend|both]"; exit 2 ;;
 esac

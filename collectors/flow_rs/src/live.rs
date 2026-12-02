@@ -110,6 +110,7 @@ pub enum Msg {
     SkippedByGateway,
     SymbolResolutionFailed(String),
     ReplayCompleted,
+    Disconnected,
     Reconnected {
         gap_s: f64,
     },
@@ -328,6 +329,9 @@ async fn transport(
         }
         let gap_start = Instant::now();
         eprintln!("dbn live: session lost ({why}) — reconnecting");
+        if tx.send(Msg::Disconnected).await.is_err() {
+            return;
+        }
         let mut backoff = Duration::from_secs(1);
         loop {
             match client.reconnect().await {
@@ -424,6 +428,42 @@ struct Counters {
     sym_fail: u64,
     reconnects: u64,
     gap_s: f64,
+    connected: bool,
+}
+
+impl Counters {
+    fn on_ack(&mut self) {
+        self.acks += 1;
+        self.connected = true;
+    }
+
+    fn on_disconnected(&mut self) {
+        self.connected = false;
+    }
+
+    fn on_reconnected(&mut self, gap_s: f64) {
+        self.reconnects += 1;
+        self.gap_s += gap_s;
+        self.connected = true;
+    }
+
+    fn on_dead(&mut self) {
+        self.connected = false;
+    }
+
+    fn feed_state(&self, stalled_s: f64) -> &'static str {
+        if !self.connected {
+            if self.acks == 0 {
+                "connecting"
+            } else {
+                "reconnecting"
+            }
+        } else if stalled_s > 0.0 {
+            "stalled"
+        } else {
+            "live"
+        }
+    }
 }
 
 fn wall() -> f64 {
@@ -516,7 +556,11 @@ async fn run_async(runner: &mut Runner, args: LiveArgs) -> Result<i32> {
                 }
                 let mono = t0.elapsed().as_secs_f64();
                 live.observe(c.data_msgs, runner.stats.prints, c.acks, mono);
-                let now_et = Utc.timestamp_opt(now.floor() as i64, 0).unwrap().with_timezone(&New_York);
+                let now_et = Utc
+                    .timestamp_opt(now.floor() as i64, 0)
+                    .single()
+                    .unwrap_or(chrono::DateTime::UNIX_EPOCH)
+                    .with_timezone(&New_York);
                 let open = is_market_open(&now_et);
                 match live.check(mono, open) {
                     Err(FeedDead(why)) => {
@@ -554,8 +598,8 @@ async fn run_async(runner: &mut Runner, args: LiveArgs) -> Result<i32> {
                         "ts": now,
                         "pid": std::process::id(),
                         "uptime_s": (now - started_wall).round(),
-                        "connected": c.acks > 0,
-                        "feed_state": if c.acks == 0 { "connecting" } else if stalled_s > 0.0 { "stalled" } else { "live" },
+                        "connected": c.connected,
+                        "feed_state": c.feed_state(stalled_s),
                         "stalled_s": stalled_s.round(),
                         "prints_total": runner.stats.prints,
                         "data_msgs": c.data_msgs,
@@ -628,7 +672,7 @@ async fn run_async(runner: &mut Runner, args: LiveArgs) -> Result<i32> {
                             runner.on_alpaca(a, today);
                         }
                     }
-                    Some(Msg::Ack) => c.acks += 1,
+                    Some(Msg::Ack) => c.on_ack(),
                     Some(Msg::SlowReader) => {
                         c.slow += 1;
                         eprintln!("dbn live: gateway says we are a SLOW READER ({} warnings) — records are still all being sent, but we are behind real time and the prints we classify are stale.", c.slow);
@@ -645,12 +689,17 @@ async fn run_async(runner: &mut Runner, args: LiveArgs) -> Result<i32> {
                         eprintln!("dbn live: replay caught up with real time (data_msgs={} prints={}) — stopping", c.data_msgs, runner.stats.prints);
                         break 'main;
                     }
+                    Some(Msg::Disconnected) => {
+                        c.on_disconnected();
+                    }
                     Some(Msg::Reconnected { gap_s }) => {
-                        c.reconnects += 1;
-                        c.gap_s += gap_s;
+                        c.on_reconnected(gap_s);
                         eprintln!("dbn live: RECONNECTED after a {gap_s:.1}s gap ({} this session, {:.1}s total). Subscriptions were replayed; the prints inside the gap are gone. A sweep cluster straddling it closes with legs missing.", c.reconnects, c.gap_s);
                     }
-                    Some(Msg::Dead(why)) => { dead = Some(why); }
+                    Some(Msg::Dead(why)) => {
+                        c.on_dead();
+                        dead = Some(why);
+                    }
                     None => {
                         let why = dead.take().unwrap_or_else(|| "transport task exited".to_string());
                         eprintln!("dbn live: transport is DEAD — {why}; flow is DARK until restart");
@@ -672,6 +721,9 @@ async fn run_async(runner: &mut Runner, args: LiveArgs) -> Result<i32> {
         // lets the sidecar flush the GTH tape + recorder (its sweep tick sees `stopping`)
         let _ = tokio::time::timeout(Duration::from_secs(3), t).await;
     }
+    if let Err(e) = runner.cycle(wall()) {
+        eprintln!("dbn live: final flush cycle failed: {e:#}");
+    }
     let (events, minutes) = runner.finish()?;
     eprintln!(
         "dbn live: stopped after {:.0}s — data_msgs={} prints={} mapped={} acks={} slow={} reconnects={} | events={:?} index_pressure_minutes={} (exit {})",
@@ -686,4 +738,46 @@ fn rss_mb() -> f64 {
         .and_then(|s| s.split_whitespace().nth(1).and_then(|p| p.parse::<f64>().ok()))
         .map(|pages| (pages * 4096.0 / 1e6 * 10.0).round() / 10.0)
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_and_feed_state_transitions() {
+        let mut c = Counters::default();
+        assert!(!c.connected);
+        assert_eq!(c.feed_state(0.0), "connecting");
+
+        // Disconnect before ever receiving an ack stays "connecting".
+        c.on_disconnected();
+        assert!(!c.connected);
+        assert_eq!(c.feed_state(0.0), "connecting");
+
+        // First ack transitions to live.
+        c.on_ack();
+        assert!(c.connected);
+        assert_eq!(c.acks, 1);
+        assert_eq!(c.feed_state(0.0), "live");
+        assert_eq!(c.feed_state(305.0), "stalled");
+
+        // Socket drop clears connected and reports "reconnecting".
+        c.on_disconnected();
+        assert!(!c.connected);
+        assert_eq!(c.feed_state(0.0), "reconnecting");
+        assert_eq!(c.feed_state(305.0), "reconnecting");
+
+        // Reconnect restores connected and "live".
+        c.on_reconnected(4.2);
+        assert!(c.connected);
+        assert_eq!(c.reconnects, 1);
+        assert!((c.gap_s - 4.2).abs() < 1e-9);
+        assert_eq!(c.feed_state(0.0), "live");
+
+        // Dead clears connected.
+        c.on_dead();
+        assert!(!c.connected);
+        assert_eq!(c.feed_state(0.0), "reconnecting");
+    }
 }

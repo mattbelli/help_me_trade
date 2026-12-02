@@ -354,6 +354,11 @@ pub async fn run(pairing: Arc<Mutex<Pairing>>, args: SidecarArgs) {
                     p.reconnects += 1;
                 }
                 lost_at.get_or_insert_with(tokio::time::Instant::now);
+                if let Some(tx) = &args.spine {
+                    if tx.send(Msg::Disconnected).await.is_err() {
+                        break;
+                    }
+                }
                 eprintln!("pairing: sidecar stream error ({e:#}); reconnect in {backoff:.0}s — a 406 means another process holds the OPRA socket");
             }
         }

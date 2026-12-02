@@ -4,10 +4,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   fetchPriceAlerts,
-  marketWsUrl,
   triggerPriceAlert,
   type PriceAlert,
 } from "@/lib/api";
+import { getMarketWsMux, type MuxHandle } from "@/lib/market-ws-mux";
 import { subscribePriceAlertRefresh } from "@/lib/price-alert-sync";
 
 export type TriggeredAlert = PriceAlert & { trigger_price?: number };
@@ -16,8 +16,6 @@ type Options = {
   enabled?: boolean;
   onTriggered?: (alert: TriggeredAlert) => void;
 };
-
-const RECONNECT_MS = 3_000;
 
 function crossed(
   prev: number,
@@ -60,35 +58,36 @@ export function usePriceAlertMonitor({
   }, []);
 
   // NOTE: there is deliberately no second load loop here. This hook used to run
-  // one, duplicating the 30s refresh in the socket effect below — two fetches of
-  // the same list in the same second, every 30s, which is what showed up in the
+  // one, duplicating the 30s refresh in the effect below — two fetches of the
+  // same list in the same second, every 30s, which is what showed up in the
   // backend log as the /api/price-alerts cadence. That effect already does the
-  // initial load (before connecting) and the periodic refresh, and it has to own
-  // the refresh anyway because it re-subscribes the socket to the new symbols.
+  // initial load (before subscribing) and the periodic refresh, and it owns
+  // updating the mux symbol set when alerts change.
   useEffect(() => {
     if (!enabled) return;
 
     let cancelled = false;
-    let ws: WebSocket | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let handle: MuxHandle | null = null;
 
-    function sendSubscription() {
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    function syncSubscription() {
+      if (!handle) return;
       const symbols = [...new Set(alertsRef.current.map((a) => a.symbol))];
-      // subscribe is replace-set; [] removes symbols after the last alert is deleted.
-      ws.send(JSON.stringify({ action: "subscribe", symbols }));
+      handle.setSymbols(symbols);
     }
 
     async function refreshAlerts() {
       await loadAlerts();
-      if (!cancelled) sendSubscription();
+      if (!cancelled) syncSubscription();
     }
 
     function handleTrigger(alert: PriceAlert, current: number) {
       const payload: TriggeredAlert = { ...alert, trigger_price: current };
       onTriggeredRef.current?.(payload);
 
-      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+      if (
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted"
+      ) {
         new Notification(`${alert.symbol} price alert`, {
           body: `${directionLabel(alert.direction)} ${alert.price.toFixed(2)} (now ${current.toFixed(2)})`,
         });
@@ -116,49 +115,24 @@ export function usePriceAlertMonitor({
       prevPrices.current[symbol] = price;
     }
 
-    function connect() {
+    loadAlerts().then(() => {
       if (cancelled) return;
-
-      ws = new WebSocket(marketWsUrl());
-
-      ws.onopen = () => {
-        if (cancelled) return;
-        sendSubscription();
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data) as {
-            type?: string;
-            symbol?: string;
-            price?: number;
-            quotes?: Record<string, { price: number }>;
-          };
-          if (msg.type === "quotes" && msg.quotes) {
-            for (const [sym, quote] of Object.entries(msg.quotes)) {
+      const symbols = [...new Set(alertsRef.current.map((a) => a.symbol))];
+      handle = getMarketWsMux().subscribe({
+        symbols,
+        onQuotes: (quotes) => {
+          for (const [sym, quote] of Object.entries(quotes)) {
+            if (typeof quote.price === "number" && quote.price > 0) {
               onPrice(sym, quote.price);
             }
           }
-          if (msg.type === "quote" && msg.symbol && msg.price != null) {
-            onPrice(msg.symbol, msg.price);
+        },
+        onQuote: (sym, frame) => {
+          if (typeof frame.price === "number" && frame.price > 0) {
+            onPrice(sym, frame.price);
           }
-        } catch {
-          // Ignore malformed frames.
-        }
-      };
-
-      ws.onclose = () => {
-        if (cancelled) return;
-        reconnectTimer = setTimeout(connect, RECONNECT_MS);
-      };
-
-      ws.onerror = () => {
-        ws?.close();
-      };
-    }
-
-    loadAlerts().then(() => {
-      if (!cancelled) connect();
+        },
+      });
     });
 
     const refresh = setInterval(() => {
@@ -170,10 +144,9 @@ export function usePriceAlertMonitor({
 
     return () => {
       cancelled = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
       clearInterval(refresh);
       unsubscribeRefresh();
-      ws?.close();
+      handle?.unsubscribe();
     };
   }, [enabled, loadAlerts]);
 

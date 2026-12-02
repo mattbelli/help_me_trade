@@ -25,6 +25,8 @@ _SECRET_PARAM = re.compile(
     re.IGNORECASE,
 )
 
+_UVICORN_LOGGERS = ("uvicorn", "uvicorn.access", "uvicorn.error")
+
 
 class RedactingFormatter(logging.Formatter):
     """Strips credential query params out of the finished log line."""
@@ -33,7 +35,30 @@ class RedactingFormatter(logging.Formatter):
         return _SECRET_PARAM.sub(r"\g<1>REDACTED", super().format(record))
 
 
+class _DelegatingRedactingFormatter(logging.Formatter):
+    """Wraps an existing handler formatter, redacting its rendered output."""
+
+    def __init__(self, inner: logging.Formatter | None, fallback_fmt: str) -> None:
+        super().__init__(fallback_fmt)
+        self._inner = inner
+
+    def format(self, record: logging.LogRecord) -> str:
+        rendered = (
+            self._inner.format(record)
+            if self._inner is not None
+            else super().format(record)
+        )
+        return _SECRET_PARAM.sub(r"\g<1>REDACTED", rendered)
+
+
 def install_log_redaction(fmt: str) -> None:
-    """Re-wrap every root handler with the redacting formatter (call after basicConfig)."""
+    """Wrap root and uvicorn handlers with redacting formatters (call after basicConfig)."""
     for handler in logging.getLogger().handlers:
         handler.setFormatter(RedactingFormatter(fmt))
+    for name in _UVICORN_LOGGERS:
+        for handler in logging.getLogger(name).handlers:
+            if isinstance(
+                handler.formatter, (RedactingFormatter, _DelegatingRedactingFormatter)
+            ):
+                continue
+            handler.setFormatter(_DelegatingRedactingFormatter(handler.formatter, fmt))

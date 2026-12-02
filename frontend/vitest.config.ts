@@ -8,7 +8,9 @@ export default defineConfig({
     include: [
       "app/api/chat/route.test.ts",
       "lib/chart-engine/**/*.test.ts",
+      "lib/api-fetch.test.ts",
       "lib/bars-cache-persist.test.ts",
+      "lib/market-ws-mux.test.ts",
       "lib/proposal-outcome.test.ts",
       "lib/workspace/watchlist-sort.test.ts",
     ],

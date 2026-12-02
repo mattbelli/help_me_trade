@@ -113,6 +113,14 @@ async fn main() -> Result<()> {
     let result = run(&args, &mut col, chan_rx).await;
     proxy_task.abort();
 
+    // Flush any buffered live events/spots/bars before shutting down the DB writer.
+    if !args.replay {
+        let now = col.now_ms();
+        col.flush_events(now);
+        col.flush_spots();
+        col.flush_bars(now);
+    }
+
     // Drain the DB queue before reporting; the summary must reflect what's on disk.
     let db_errors = col.db.as_ref().map(|w| w.errors.clone());
     if let Some(w) = col.db.take() {
@@ -275,17 +283,6 @@ async fn session(
                 if unsub.len() > 1 { tx.send(Message::Binary(pack(&map(unsub)))).await?; }
                 if subs.len() > 1 { tx.send(Message::Binary(pack(&map(subs)))).await?; }
             }
-            msg = rx.next() => {
-                let Some(msg) = msg else { return Ok(SessionEnd::Closed) };
-                last_rx = Instant::now();
-                ping_sent = None;
-                match msg? {
-                    Message::Binary(b) => col.on_frame(&b),
-                    Message::Text(t) => col.on_frame(t.as_bytes()), // never expected (msgpack negotiated)
-                    Message::Close(_) => return Ok(SessionEnd::Closed),
-                    _ => {}
-                }
-            }
             _ = flush_tick.tick(), if !args.replay => {
                 let now = col.now_ms();
                 col.flush_events(now);
@@ -314,6 +311,17 @@ async fn session(
                         tx.send(Message::Ping(Vec::new())).await?;
                         ping_sent = Some(Instant::now());
                     }
+                    _ => {}
+                }
+            }
+            msg = rx.next() => {
+                let Some(msg) = msg else { return Ok(SessionEnd::Closed) };
+                last_rx = Instant::now();
+                ping_sent = None;
+                match msg? {
+                    Message::Binary(b) => col.on_frame(&b),
+                    Message::Text(t) => col.on_frame(t.as_bytes()), // never expected (msgpack negotiated)
+                    Message::Close(_) => return Ok(SessionEnd::Closed),
                     _ => {}
                 }
             }

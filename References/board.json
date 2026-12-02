@@ -1,5 +1,5 @@
 {
- "updated_at": "2026-12-01",
+ "updated_at": "2026-12-02",
  "lanes": [
   "inbox",
   "founder",
@@ -9,6 +9,17 @@
   "done"
  ],
  "cards": [
+  {
+   "num": 358,
+   "id": "audit-round-5-option-b-websocket-multiplexer-rus",
+   "title": "Audit Round 5 (Option B): WebSocket multiplexer, Rust collector safety & ops/log hygiene",
+   "lane": "done",
+   "type": "bug",
+   "priority": "p1",
+   "owner": "agent",
+   "updated_at": "2026-12-02",
+   "notes": "Tier 3 remediation: tab-wide /ws/market multiplexer across all 6 frontend hooks with 0ms hotkey page-switch invariant + zero-lag hidden-page flush, apiFetch timeout/abort fix, news URL validation, LAN client_request_id UUID fallback; equity_rs + flow_rs NaN/UTF-8/timestamp panic fixes, biased timer starvation fix, SIGTERM flushes, batched events tx, bounded pending_alpaca, honest flow.json connected/feed_state; serv-deploy.sh set -euo pipefail + active/health checks, /docs|/redoc|/openapi.json auth gate, uvicorn.access log redaction."
+  },
   {
    "num": 357,
    "id": "sync-mobile-xcode-27-schwab-portfolio-sparklines",

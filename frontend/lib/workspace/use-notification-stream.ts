@@ -2,7 +2,8 @@
 
 import { useEffect } from "react";
 
-import { marketWsUrl, type ServerNotification } from "@/lib/api";
+import type { ServerNotification } from "@/lib/api";
+import { getMarketWsMux } from "@/lib/market-ws-mux";
 import {
   isPriceAlertsChangedMessage,
   requestPriceAlertRefresh,
@@ -13,8 +14,6 @@ import {
   mapServerNotification,
   useNotificationStore,
 } from "./use-notification-store";
-
-const RECONNECT_MS = 3_000;
 
 type NotificationWsMessage = ServerNotification & { type: "notification" };
 
@@ -56,70 +55,43 @@ export function useNotificationStream({
 
     void requestAlertNotifications();
 
-    let cancelled = false;
-    let ws: WebSocket | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-
-    function connect() {
-      if (cancelled) return;
-
-      ws = new WebSocket(marketWsUrl());
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data) as Record<string, unknown>;
-
-          if (isPriceAlertsChangedMessage(msg)) {
-            requestPriceAlertRefresh();
-            return;
-          }
-
-          if (isNotificationMessage(msg)) {
-            useNotificationStore
-              .getState()
-              .addNotification(mapServerNotification(msg));
-            return;
-          }
-
-          if (isNotificationUpdateMessage(msg)) {
-            useNotificationStore.getState().applyUpdate(msg.id, {
-              read: msg.read,
-              dismissed: msg.dismissed,
-            });
-          }
-        } catch {
-          // Ignore malformed frames.
-        }
-      };
-
-      ws.onopen = () => {
-        // Reconcile anything committed while this client was disconnected.
-        requestPriceAlertRefresh();
-      };
-
-      ws.onclose = () => {
-        if (cancelled) return;
-        reconnectTimer = setTimeout(connect, RECONNECT_MS);
-      };
-
-      ws.onerror = () => {
-        ws?.close();
-      };
-    }
-
     const catchUpIfVisible = () => {
       if (document.visibilityState === "visible") requestPriceAlertRefresh();
     };
     document.addEventListener("visibilitychange", catchUpIfVisible);
     window.addEventListener("focus", catchUpIfVisible);
-    connect();
+
+    const handle = getMarketWsMux().subscribe({
+      onMessage: (msg) => {
+        if (isPriceAlertsChangedMessage(msg)) {
+          requestPriceAlertRefresh();
+          return;
+        }
+
+        if (isNotificationMessage(msg)) {
+          useNotificationStore
+            .getState()
+            .addNotification(mapServerNotification(msg));
+          return;
+        }
+
+        if (isNotificationUpdateMessage(msg)) {
+          useNotificationStore.getState().applyUpdate(msg.id, {
+            read: msg.read,
+            dismissed: msg.dismissed,
+          });
+        }
+      },
+      onOpen: () => {
+        // Reconcile anything committed while this client was disconnected.
+        requestPriceAlertRefresh();
+      },
+    });
 
     return () => {
-      cancelled = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
       document.removeEventListener("visibilitychange", catchUpIfVisible);
       window.removeEventListener("focus", catchUpIfVisible);
-      ws?.close();
+      handle.unsubscribe();
     };
   }, [enabled]);
 }

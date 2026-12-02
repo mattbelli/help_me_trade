@@ -271,10 +271,11 @@ impl Collector {
 
     pub fn lag_percentiles(&mut self) -> (f64, f64) {
         let mut s = std::mem::take(&mut self.lag_samples);
+        s.retain(|x| x.is_finite());
         if s.is_empty() {
             return (f64::NAN, f64::NAN);
         }
-        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        s.sort_by(f64::total_cmp);
         let n = s.len();
         (s[n / 2], s[(n - 1).min((n as f64 * 0.95) as usize)])
     }
@@ -455,4 +456,48 @@ fn rss_mb() -> f64 {
         .and_then(|s| s.split_whitespace().nth(1).and_then(|p| p.parse::<f64>().ok()))
         .map(|pages| (pages * 4096.0 / 1e6 * 10.0).round() / 10.0)
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    fn test_collector() -> (PathBuf, Collector) {
+        let dir = std::env::temp_dir().join(format!("eq_col_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("trading.db");
+        let bars_path = dir.join("bars.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE equity_tape_events (id TEXT PRIMARY KEY, ingest_seq INTEGER, ts TEXT, symbol TEXT, event_type TEXT, exchange TEXT, price REAL, size INTEGER, notional_usd REAL, direction TEXT, direction_basis TEXT, conditions TEXT, reason TEXT, caveat TEXT, detail TEXT, created_at TEXT);
+             CREATE TABLE bus_ingest_sequences (store TEXT PRIMARY KEY, next_seq INTEGER NOT NULL);
+             CREATE TABLE fusion_spot_cache (symbol TEXT PRIMARY KEY, price TEXT, ts TEXT, updated_at TEXT);",
+        )
+        .unwrap();
+        let writer = Writer::open(&db_path, &bars_path).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let proxy = Proxy::new(tx);
+        let col = Collector::new(true, dir.join("profiles"), proxy, writer);
+        (dir, col)
+    }
+
+    #[test]
+    fn lag_percentiles_filters_non_finite_samples() {
+        let (dir, mut col) = test_collector();
+        col.lag_samples = vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let (p50, p95) = col.lag_percentiles();
+        assert!(p50.is_nan() && p95.is_nan());
+
+        col.lag_samples = vec![10.0, f64::NAN, 50.0, f64::INFINITY, 30.0, 20.0, 40.0];
+        let (p50, p95) = col.lag_percentiles();
+        assert_eq!(p50, 30.0);
+        assert_eq!(p95, 50.0);
+
+        if let Some(w) = col.db.take() {
+            w.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

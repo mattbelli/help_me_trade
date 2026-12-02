@@ -107,10 +107,24 @@ fn run(
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Events(events) => {
-                for ev in &events {
-                    if let Err(e) = insert_event(&mut conn, ev) {
+                if events.is_empty() {
+                    continue;
+                }
+                if events.len() == 1 {
+                    if let Err(e) = insert_event(&mut conn, &events[0]) {
                         errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        eprintln!("db: insert_event {} failed: {e:#}", ev.id);
+                        eprintln!("db: insert_event {} failed: {e:#}", events[0].id);
+                    }
+                } else if let Err(batch_err) = insert_events_batch(&mut conn, &events) {
+                    eprintln!(
+                        "db: batch insert ({} events) failed ({batch_err:#}) — falling back to per-event inserts",
+                        events.len()
+                    );
+                    for ev in &events {
+                        if let Err(e) = insert_event(&mut conn, ev) {
+                            errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            eprintln!("db: insert_event {} failed: {e:#}", ev.id);
+                        }
                     }
                 }
             }
@@ -134,10 +148,8 @@ fn run(
     }
 }
 
-/// `insert_event`: upsert on id; new ids take the next ingest_seq; ts/created_at
-/// keep first-detection values.
-fn insert_event(conn: &mut Connection, ev: &Event) -> Result<()> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+/// `insert_event_in_tx`: upsert one event inside an existing Immediate transaction.
+fn insert_event_in_tx(tx: &rusqlite::Transaction<'_>, ev: &Event) -> Result<()> {
     let existing: Option<Option<i64>> = tx
         .query_row("SELECT ingest_seq FROM equity_tape_events WHERE id = ?1", [&ev.id], |r| r.get(0))
         .optional()?;
@@ -191,6 +203,24 @@ fn insert_event(conn: &mut Connection, ev: &Event) -> Result<()> {
             now_iso(),
         ],
     )?;
+    Ok(())
+}
+
+/// `insert_event`: upsert on id; new ids take the next ingest_seq; ts/created_at
+/// keep first-detection values.
+fn insert_event(conn: &mut Connection, ev: &Event) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    insert_event_in_tx(&tx, ev)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Persist a slice of events in a single Immediate SQLite transaction.
+fn insert_events_batch(conn: &mut Connection, events: &[Event]) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for ev in events {
+        insert_event_in_tx(&tx, ev)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -242,4 +272,107 @@ fn put_bars(conn: &mut Connection, flush: &BarFlush) -> Result<()> {
     )?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_event(id: &str, symbol: &str) -> Event {
+        Event {
+            id: id.to_string(),
+            ts: "2026-08-18T14:30:00Z".to_string(),
+            symbol: symbol.to_string(),
+            event_type: "equity_block",
+            exchange: Some("Q".to_string()),
+            price: 150.0,
+            size: 20_000,
+            notional_usd: 3_000_000.0,
+            direction: "buy_side",
+            direction_basis: "tick",
+            conditions: vec![],
+            reason: "test".to_string(),
+            caveat: "test",
+            detail: json!({"floor_usd": 1_000_000.0}),
+        }
+    }
+
+    fn init_test_dbs(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("eq_db_test_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("trading.db");
+        let bars_path = dir.join("bars.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE equity_tape_events (
+                id TEXT PRIMARY KEY,
+                ingest_seq INTEGER,
+                ts TEXT,
+                symbol TEXT NOT NULL CHECK(symbol != 'BAD_SYM'),
+                event_type TEXT,
+                exchange TEXT,
+                price REAL,
+                size INTEGER,
+                notional_usd REAL,
+                direction TEXT,
+                direction_basis TEXT,
+                conditions TEXT,
+                reason TEXT,
+                caveat TEXT,
+                detail TEXT,
+                created_at TEXT
+            );
+            CREATE TABLE bus_ingest_sequences (store TEXT PRIMARY KEY, next_seq INTEGER NOT NULL);
+            CREATE TABLE fusion_spot_cache (symbol TEXT PRIMARY KEY, price TEXT, ts TEXT, updated_at TEXT);",
+        )
+        .unwrap();
+        (dir, db_path, bars_path)
+    }
+
+    #[test]
+    fn batched_events_persist_in_one_tx_and_fallback_isolates_bad_event() {
+        let (dir, db_path, bars_path) = init_test_dbs("batch");
+        let writer = Writer::open(&db_path, &bars_path).unwrap();
+        let errs = writer.errors.clone();
+
+        // Happy-path multi-event batch
+        assert!(writer.send(Cmd::Events(vec![
+            sample_event("e1", "AAPL"),
+            sample_event("e2", "MSFT"),
+            sample_event("e3", "NVDA"),
+        ])));
+
+        // Batch containing one CHECK-failing event: batch rolls back and per-event fallback saves e4 & e6.
+        assert!(writer.send(Cmd::Events(vec![
+            sample_event("e4", "SPY"),
+            sample_event("e5", "BAD_SYM"),
+            sample_event("e6", "QQQ"),
+        ])));
+
+        writer.shutdown();
+
+        assert_eq!(errs.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let conn = Connection::open(&db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, ingest_seq FROM equity_tape_events ORDER BY ingest_seq ASC")
+            .unwrap();
+        let rows: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("e1".to_string(), 1),
+                ("e2".to_string(), 2),
+                ("e3".to_string(), 3),
+                ("e4".to_string(), 4),
+                ("e6".to_string(), 5),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

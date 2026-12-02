@@ -30,7 +30,7 @@ pub fn caveat_for_direction(d: Dir) -> &'static str {
 pub fn ts_ms_to_iso(ts_ms: i64) -> String {
     let secs = ts_ms.div_euclid(1000);
     let ms = ts_ms.rem_euclid(1000);
-    let dt = chrono::DateTime::from_timestamp(secs, 0).expect("ts in range");
+    let dt = chrono::DateTime::from_timestamp(secs, 0).unwrap_or(chrono::DateTime::UNIX_EPOCH);
     format!("{}.{:03}Z", dt.format("%Y-%m-%dT%H:%M:%S"), ms)
 }
 
@@ -271,5 +271,13 @@ mod tests {
         assert_eq!(fmt_strike(52.5), "$52.5");
         assert_eq!(expiry_month("2026-12-18"), "Dec");
         assert_eq!(ts_ms_to_iso(1786973401328), "2026-08-17T13:30:01.328Z");
+    }
+
+    #[test]
+    fn ts_ms_to_iso_handles_out_of_range_timestamps() {
+        let max_iso = ts_ms_to_iso(i64::MAX);
+        let min_iso = ts_ms_to_iso(i64::MIN);
+        assert!(max_iso.starts_with("1970-01-01T00:00:00."), "{max_iso}");
+        assert!(min_iso.starts_with("1970-01-01T00:00:00."), "{min_iso}");
     }
 }

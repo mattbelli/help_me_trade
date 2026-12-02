@@ -411,14 +411,17 @@ impl SpreadStats {
         if self.seen % SPREAD_SAMPLE_EVERY != 0 {
             return;
         }
-        if bid <= 0.0 || ask <= bid {
+        if !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || ask <= bid {
             return;
         }
         let bps = (ask - bid) / ((ask + bid) / 2.0) * 1e4;
+        if !bps.is_finite() {
+            return;
+        }
         let dq = self.samples.entry(symbol.to_string()).or_default();
         if dq.len() >= 8 {
             let mut sorted: Vec<f64> = dq.iter().copied().collect();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            sorted.sort_by(f64::total_cmp);
             let median = sorted[sorted.len() / 2];
             if median > 0.0 {
                 let ratio = bps / median;
@@ -437,7 +440,7 @@ impl SpreadStats {
     pub fn top_wideners(&mut self, n: usize) -> Vec<(String, f64, f64)> {
         let mut items: Vec<(String, f64, f64)> =
             self.max_ratio.iter().map(|(s, (r, b))| (s.clone(), *r, *b)).collect();
-        items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        items.sort_by(|a, b| b.1.total_cmp(&a.1));
         items.truncate(n);
         self.max_ratio.clear();
         items
@@ -560,7 +563,11 @@ impl TapeDetector {
             "undetermined"
         };
         let ts_s = ts.trim().to_string();
-        let date = if ts_s.len() >= 10 { ts_s[..10].to_string() } else { String::new() };
+        let date = if ts_s.chars().count() >= 10 {
+            ts_s.chars().take(10).collect()
+        } else {
+            String::new()
+        };
         let tid = trade_id.unwrap_or_else(|| ts_s.clone());
         let venue = if kind == "dark_pool" { "off-exchange (TRF)".to_string() } else { format!("exchange {ex}") };
         let reason = format!(
@@ -596,6 +603,58 @@ impl TapeDetector {
         }
         self.pending.push_back(ev.clone());
         Some(ev)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spread_stats_ignores_nan_and_non_finite_quotes() {
+        let mut stats = SpreadStats::default();
+        // Feed non-finite quotes on sampled ticks (every SPREAD_SAMPLE_EVERY) alongside valid quotes.
+        for i in 0..(SPREAD_SAMPLE_EVERY * 15) {
+            if i % (SPREAD_SAMPLE_EVERY * 3) == SPREAD_SAMPLE_EVERY - 1 {
+                stats.on_quote("AAPL", f64::NAN, 100.0);
+                stats.on_quote("AAPL", 100.0, f64::NAN);
+                stats.on_quote("AAPL", 100.0, f64::INFINITY);
+                stats.on_quote("AAPL", f64::NEG_INFINITY, 100.0);
+            } else {
+                stats.on_quote("AAPL", 100.0, 100.10);
+            }
+        }
+        // Trigger a legitimate widening event after baseline fills.
+        for _ in 0..SPREAD_SAMPLE_EVERY {
+            stats.on_quote("AAPL", 100.0, 101.0);
+        }
+        let top = stats.top_wideners(5);
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].0, "AAPL");
+        assert!(top[0].1.is_finite() && top[0].2.is_finite());
+    }
+
+    #[test]
+    fn tape_detector_handles_multibyte_utf8_timestamp_without_panicking() {
+        let mut det = TapeDetector::new(PathBuf::from("/nonexistent_profile_dir"), false);
+        // Byte index 10 falls in the middle of a multi-byte UTF-8 character (`—` is 3 bytes).
+        let weird_ts = "2026-08-1—extra";
+        assert!(weird_ts.len() >= 10);
+        assert!(!weird_ts.is_char_boundary(10));
+        let ev = det.on_print(
+            "AAPL",
+            200.0,
+            60_000, // $12M notional > NO_PROFILE_MIN_NOTIONAL_USD ($10M)
+            "D",
+            &[],
+            weird_ts,
+            Some("tid1".into()),
+            Some(199.5),
+            100.0,
+            100.0,
+        );
+        let ev = ev.expect("expected dark_pool event");
+        assert_eq!(ev.id, "eq_2026-08-1—_AAPL_dp_tid1");
     }
 }
 
