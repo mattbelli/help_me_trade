@@ -58,6 +58,19 @@ function itemKey(item: WatchlistNewsItem): string {
   return item.url || `${item.headline}|${item.datetime ?? ""}`;
 }
 
+function safeExternalUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function NewsWidget({ config }: WidgetProps) {
   const channel: ChannelId = config.channel ?? "none";
   const channelSymbol = useChannelSymbol(channel);
@@ -173,6 +186,7 @@ export function NewsWidget({ config }: WidgetProps) {
           {items.map((item) => {
             const key = itemKey(item);
             const isFresh = freshKeys.has(key);
+            const href = safeExternalUrl(item.url);
             return (
               <motion.li
                 key={key}
@@ -199,15 +213,21 @@ export function NewsWidget({ config }: WidgetProps) {
                       {relativeTime(item.datetime)}
                     </span>
                   </div>
-                  <a
-                    href={item.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-[length:var(--fs-body)] leading-snug text-foreground transition-colors hover:text-[var(--c-accent)]"
-                  >
-                    {item.headline}
-                    <ExternalLink className="mb-0.5 ml-1 inline size-2.5 text-[var(--fg-faint)]" />
-                  </a>
+                  {href ? (
+                    <a
+                      href={href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[length:var(--fs-body)] leading-snug text-foreground transition-colors hover:text-[var(--c-accent)]"
+                    >
+                      {item.headline}
+                      <ExternalLink className="mb-0.5 ml-1 inline size-2.5 text-[var(--fg-faint)]" />
+                    </a>
+                  ) : (
+                    <span className="text-[length:var(--fs-body)] leading-snug text-foreground">
+                      {item.headline}
+                    </span>
+                  )}
                   {item.summary ? (
                     <span className="line-clamp-2 text-[length:var(--fs-table)] text-[var(--fg-dim)]">
                       {item.summary}

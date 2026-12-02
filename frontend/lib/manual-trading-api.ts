@@ -52,16 +52,40 @@ function adminToken(): string {
     : "";
 }
 
+export function generateClientRequestId(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.getRandomValues === "function"
+  ) {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    // RFC 4122 version 4 & variant 10xx
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(
+      "",
+    );
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  const ts = Date.now().toString(16);
+  const rand =
+    Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2);
+  return `${ts}-${rand.slice(0, 16)}`;
+}
+
 async function verb(
   path: string,
   body: Record<string, unknown>,
 ): Promise<ManualVerbResult> {
   // Per-call idempotency id: a network-layer retry replays the first outcome
   // server-side instead of double-placing.
-  const requestId =
-    typeof crypto !== "undefined" && "randomUUID" in crypto
-      ? crypto.randomUUID()
-      : undefined;
+  const requestId = generateClientRequestId();
   const res = await apiFetch(
     `${API_BASE}${path}`,
     {

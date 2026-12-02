@@ -26,6 +26,44 @@ export function apiAuthHeaders(
   return headers;
 }
 
+function combineAbortSignals(
+  callerSignal: AbortSignal | null | undefined,
+  timeoutSignal: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!callerSignal) {
+    return { signal: timeoutSignal, cleanup: () => {} };
+  }
+  if (
+    typeof AbortSignal !== "undefined" &&
+    typeof AbortSignal.any === "function"
+  ) {
+    return {
+      signal: AbortSignal.any([callerSignal, timeoutSignal]),
+      cleanup: () => {},
+    };
+  }
+  const combined = new AbortController();
+  if (callerSignal.aborted) {
+    combined.abort(callerSignal.reason);
+    return { signal: combined.signal, cleanup: () => {} };
+  }
+  if (timeoutSignal.aborted) {
+    combined.abort(timeoutSignal.reason);
+    return { signal: combined.signal, cleanup: () => {} };
+  }
+  const onCallerAbort = () => combined.abort(callerSignal.reason);
+  const onTimeoutAbort = () => combined.abort(timeoutSignal.reason);
+  callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  timeoutSignal.addEventListener("abort", onTimeoutAbort, { once: true });
+  return {
+    signal: combined.signal,
+    cleanup: () => {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+      timeoutSignal.removeEventListener("abort", onTimeoutAbort);
+    },
+  };
+}
+
 export async function apiFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
@@ -33,7 +71,15 @@ export async function apiFetch(
   tokenOverride?: string,
 ): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const { signal, cleanup } = combineAbortSignals(
+    init?.signal,
+    controller.signal,
+  );
   try {
     return await fetch(input, {
       ...init,
@@ -45,11 +91,11 @@ export async function apiFetch(
       // (measured 2026-07-25: 6 preflights per 6 fetches vs 1 on the default
       // mode). Pinned here so the chokepoint owns cache policy for every caller.
       cache: "default",
-      signal: init?.signal ?? controller.signal,
+      signal,
       headers: apiAuthHeaders(init?.headers, tokenOverride),
     });
   } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
+    if (timedOut) {
       throw new Error(
         "API request timed out — is the backend running on port 8000?",
       );
@@ -57,6 +103,7 @@ export async function apiFetch(
     throw err;
   } finally {
     clearTimeout(timer);
+    cleanup();
   }
 }
 

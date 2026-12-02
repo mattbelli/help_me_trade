@@ -67,6 +67,7 @@ pub struct Matcher {
     max_pending: usize,
     keys: HashMap<Key, KeyState>,
     expiry: VecDeque<(i64, Key, u64)>,
+    a_expiry: VecDeque<(i64, Key, u64)>,
     last_gc_ns: i64,
     pub matched: u64,
     pub tolerance_rejects: u64,
@@ -94,6 +95,7 @@ impl Matcher {
             max_pending,
             keys: HashMap::new(),
             expiry: VecDeque::new(),
+            a_expiry: VecDeque::new(),
             last_gc_ns: 0,
             matched: 0,
             tolerance_rejects: 0,
@@ -140,7 +142,11 @@ impl Matcher {
         ks.a_pend.insert(k, (cond.to_string(), ts_ns, shadow));
         self.pending_alpaca += 1;
         self.pending_alpaca_peak = self.pending_alpaca_peak.max(self.pending_alpaca);
+        self.a_expiry.push_back((now_ns, key.clone(), k));
         self.pair(&key, out);
+        if self.pending_alpaca > self.max_pending {
+            self.evict_over_cap(out);
+        }
     }
 
     fn pair(&mut self, key: &Key, out: &mut Vec<Resolution>) {
@@ -148,20 +154,32 @@ impl Matcher {
         while ks.pair_next < ks.d_next && ks.pair_next < ks.a_next {
             let k = ks.pair_next;
             ks.pair_next += 1;
-            let entry = ks.d_pend.remove(&k).flatten();
-            let (cond, a_ts, shadow) = ks.a_pend.remove(&k).expect("a_pend has k < a_next");
-            self.pending_alpaca -= 1;
-            let Some((print_id, d_ts)) = entry else {
-                self.cond_after_expiry += 1; // slot expired before the twin arrived
-                continue;
-            };
-            self.pending_dbn -= 1;
-            if (a_ts - d_ts).abs() <= TOL_NS {
-                self.matched += 1;
-                out.push((print_id, cond, Why::Matched, shadow));
-            } else {
-                self.tolerance_rejects += 1;
-                out.push((print_id, String::new(), Why::Tolerance, Shadow::default()));
+            let d_entry = ks.d_pend.remove(&k).flatten();
+            let a_entry = ks.a_pend.remove(&k);
+            match (d_entry, a_entry) {
+                (Some((print_id, d_ts)), Some((cond, a_ts, shadow))) => {
+                    self.pending_dbn -= 1;
+                    self.pending_alpaca -= 1;
+                    if (a_ts - d_ts).abs() <= TOL_NS {
+                        self.matched += 1;
+                        out.push((print_id, cond, Why::Matched, shadow));
+                    } else {
+                        self.tolerance_rejects += 1;
+                        out.push((print_id, String::new(), Why::Tolerance, Shadow::default()));
+                    }
+                }
+                (None, Some(_)) => {
+                    self.pending_alpaca -= 1;
+                    self.cond_after_expiry += 1; // DBN slot expired/evicted before twin arrived
+                }
+                (Some((print_id, _)), None) => {
+                    self.pending_dbn -= 1;
+                    self.expired += 1; // Alpaca slot already expired/evicted before DBN arrived
+                    out.push((print_id, String::new(), Why::Expired, Shadow::default()));
+                }
+                (None, None) => {
+                    // Both sides already expired/evicted and decremented their pending counters.
+                }
             }
         }
     }
@@ -180,6 +198,17 @@ impl Matcher {
             self.pending_dbn -= 1;
             self.expired += 1;
             out.push((print_id, String::new(), Why::Expired, Shadow::default()));
+        }
+        while let Some((t, _, _)) = self.a_expiry.front() {
+            if *t > cutoff {
+                break;
+            }
+            let (_, key, k) = self.a_expiry.pop_front().unwrap();
+            let Some(ks) = self.keys.get_mut(&key) else { continue };
+            if ks.a_pend.remove(&k).is_some() {
+                self.pending_alpaca -= 1;
+                self.alpaca_orphans += 1;
+            }
         }
         if now_ns - self.last_gc_ns >= self.horizon_ns {
             self.last_gc_ns = now_ns;
@@ -207,6 +236,14 @@ impl Matcher {
             self.pending_dbn -= 1;
             self.evicted += 1;
             out.push((print_id, String::new(), Why::Evicted, Shadow::default()));
+        }
+        while self.pending_alpaca > self.max_pending {
+            let Some((_, key, k)) = self.a_expiry.pop_front() else { break };
+            let Some(ks) = self.keys.get_mut(&key) else { continue };
+            if ks.a_pend.remove(&k).is_some() {
+                self.pending_alpaca -= 1;
+                self.alpaca_orphans += 1;
+            }
         }
     }
 }
@@ -458,8 +495,10 @@ impl Pairing {
         let top_a: Vec<String> = top_a.iter().take(8).map(|(r, n)| format!("{r}={n}")).collect();
         let mut d = std::mem::take(&mut self.d_lags_ms);
         let mut a = std::mem::take(&mut self.a_lags_ms);
-        d.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        a.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        d.retain(|x| x.is_finite());
+        a.retain(|x| x.is_finite());
+        d.sort_by(f64::total_cmp);
+        a.sort_by(f64::total_cmp);
         format!(
             "pairing: dbn={} alp={} matched={} ({:.1}% of {} resolved) enriched={} att_pend={} repairs={} \
              tol={} expired={} evicted={} late_twin={} orphans={} | enrich {} | \
@@ -599,5 +638,48 @@ mod tests {
         p.on_alpaca("SPXW260818C06400000", now + 3_000 * MS, 250, 10, "a", Shadow::default(), now + 3_200 * MS);
         assert!(p.drain_repairs().is_empty());
         assert!(is_multileg("f") && is_multileg("s") && !is_multileg("a") && !is_multileg(""));
+    }
+
+    #[test]
+    fn pending_alpaca_expires_and_caps_on_continuously_active_key() {
+        // 1. Expiration on an actively trading key (ks.last_ns always > cutoff, so idle GC never runs).
+        let mut m = Matcher::new(100 * MS, MAX_PENDING);
+        let mut out = Vec::new();
+        for i in 0..5i64 {
+            let t = i * 40 * MS; // 0, 40, 80, 120, 160 ms
+            m.on_alpaca_trade(key(), t, "a", Shadow::default(), t, &mut out);
+        }
+        assert_eq!(m.pending_alpaca, 5);
+        // At t = 180 ms, cutoff = 80 ms: slots at 0, 40, 80 ms expire even though key last_ns = 160 ms > cutoff!
+        m.sweep(180 * MS, &mut out);
+        assert_eq!(m.pending_alpaca, 2);
+        assert_eq!(m.alpaca_orphans, 3);
+        assert!(m.keys.contains_key(&key()));
+
+        // A late DBN print pairing against an expired Alpaca slot resolves cleanly without panicking.
+        m.on_dbn_print(key(), 190 * MS, 42, 190 * MS, &mut out);
+        assert_eq!(out, vec![(42, String::new(), Why::Expired, Shadow::default())]);
+        assert_eq!(m.pending_dbn, 0);
+        assert_eq!(m.expired, 1);
+
+        // 2. Cap eviction bounds pending_alpaca <= max_pending on one active key.
+        let mut m = Matcher::new(HORIZON_NS, 3);
+        let mut out = Vec::new();
+        for i in 0..6i64 {
+            m.on_alpaca_trade(key(), i * MS, "b", Shadow::default(), i * MS, &mut out);
+        }
+        assert_eq!(m.pending_alpaca, 3);
+        assert_eq!(m.alpaca_orphans, 3);
+        // Slots 0, 1, 2 were evicted; slots 3, 4, 5 remain live in a_pend.
+        for i in 0..3u64 {
+            out.clear();
+            m.on_dbn_print(key(), i as i64 * MS, i, 10 * MS, &mut out);
+            assert_eq!(out, vec![(i, String::new(), Why::Expired, Shadow::default())]);
+        }
+        // Slot 3 pairs normally with the surviving Alpaca entry at t = 3 ms!
+        out.clear();
+        m.on_dbn_print(key(), 3 * MS, 3, 10 * MS, &mut out);
+        assert_eq!(out, vec![(3, "b".to_string(), Why::Matched, Shadow::default())]);
+        assert_eq!(m.pending_alpaca, 2);
     }
 }

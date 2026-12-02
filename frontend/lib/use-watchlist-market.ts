@@ -2,11 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 
-import {
-  fetchWatchlistMarket,
-  marketWsUrl,
-  type WatchlistQuote,
-} from "@/lib/api";
+import { fetchWatchlistMarket, type WatchlistQuote } from "@/lib/api";
+import { getMarketWsMux } from "@/lib/market-ws-mux";
 import { usePageActive } from "@/lib/workspace/page-active-context";
 
 // Full REST refresh cadence. The WS carries live prices (incl. extended/overnight ext_*
@@ -14,7 +11,6 @@ import { usePageActive } from "@/lib/workspace/page-active-context";
 // client overnight). 5 min was far too long — the displayed ext_price went stale until a
 // manual reload. 20 s steady polling matches the phone and is well under any burst limit.
 const MARKET_REFRESH_MS = 20_000;
-const RECONNECT_MS = 3_000;
 
 function symbolsFromKey(key: string): string[] {
   if (!key) return [];
@@ -26,12 +22,21 @@ type Options = {
   enabled?: boolean;
 };
 
+type FlushControl = {
+  flushNow: () => void;
+  cancelRaf: () => void;
+};
+
 export function useWatchlistMarket({ symbols, enabled = true }: Options) {
-  // The socket stays connected on a hidden page (it is push, and reconnecting on
-  // every page switch costs more than it saves) — only the REST floor pauses.
+  // All mounted workspace pages stay subscribed to the mux (0 ms hotkey page
+  // switching); while hidden/inactive, ticks accumulate in memory and flush in
+  // one batch the instant the page becomes active and visible. Only the 20s
+  // REST floor pauses while inactive.
   const pageActive = usePageActive();
   const pageActiveRef = useRef(pageActive);
   pageActiveRef.current = pageActive;
+
+  const flushControlRef = useRef<FlushControl | null>(null);
 
   const [quotes, setQuotes] = useState<Record<string, WatchlistQuote>>({});
   const [spyChangePct, setSpyChangePct] = useState<number | null>(null);
@@ -45,6 +50,7 @@ export function useWatchlistMarket({ symbols, enabled = true }: Options) {
     const active = enabled && symbolList.length > 0;
 
     if (!active) {
+      flushControlRef.current = null;
       setQuotes((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       setLive((prev) => (prev ? false : prev));
       setLoading((prev) => (prev ? false : prev));
@@ -52,35 +58,27 @@ export function useWatchlistMarket({ symbols, enabled = true }: Options) {
     }
 
     let cancelled = false;
-    let ws: WebSocket | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let sparkTimer: ReturnType<typeof setInterval> | null = null;
 
     // One setState per tick re-rendered every watchlist row hundreds of times
-    // a second and starved the main thread; coalesce ticks to one flush per frame.
+    // a second and starved the main thread; coalesce ticks to one flush per
+    // animation frame while visible, or hold in memory while hidden/inactive.
     let pending: Record<string, Partial<WatchlistQuote>> = {};
+    let hasPending = false;
     let flushFrame: number | null = null;
 
-    function queueQuote(symbol: string, patch: Partial<WatchlistQuote>) {
-      const merged: Record<string, unknown> = { ...pending[symbol] };
-      for (const [k, v] of Object.entries(patch)) {
-        if (v != null) merged[k] = v;
-      }
-      pending[symbol] = merged as Partial<WatchlistQuote>;
-      flushFrame ??= requestAnimationFrame(flushQuotes);
+    function isVisibleAndActive(): boolean {
+      return (
+        pageActiveRef.current &&
+        (typeof document === "undefined" || !document.hidden)
+      );
     }
 
-    function flushQuotes() {
-      flushFrame = null;
-      const batch = pending;
-      pending = {};
-      setQuotes((prev) => {
-        const out = { ...prev };
-        for (const [symbol, patch] of Object.entries(batch)) {
-          out[symbol] = mergedQuote(prev, symbol, patch);
-        }
-        return out;
-      });
+    function cancelPendingRaf() {
+      if (flushFrame != null) {
+        cancelAnimationFrame(flushFrame);
+        flushFrame = null;
+      }
     }
 
     function mergedQuote(
@@ -90,15 +88,34 @@ export function useWatchlistMarket({ symbols, enabled = true }: Options) {
     ): WatchlistQuote {
       return {
         ...prev[symbol],
-        price: patch.price ?? prev[symbol]?.price ?? 0,
-        change_pct: patch.change_pct ?? prev[symbol]?.change_pct ?? 0,
-        sparkline: patch.sparkline ?? prev[symbol]?.sparkline ?? [],
+        ...patch,
+        price:
+          patch.price != null && patch.price > 0
+            ? patch.price
+            : (prev[symbol]?.price ?? 0),
+        change_pct:
+          patch.change_pct !== undefined
+            ? patch.change_pct
+            : (prev[symbol]?.change_pct ?? 0),
+        sparkline:
+          patch.sparkline && patch.sparkline.length > 0
+            ? patch.sparkline
+            : (prev[symbol]?.sparkline ?? []),
         // Carry the extended/overnight fields through — the displayed price uses these
-        // when the market_session is pre/post/overnight. Dropping them was why the web
-        // froze at the last REST refresh while the phone (which polls fast) stayed live.
-        ext_price: patch.ext_price ?? prev[symbol]?.ext_price ?? null,
-        ext_change_pct: patch.ext_change_pct ?? prev[symbol]?.ext_change_pct ?? null,
-        market_session: patch.market_session ?? prev[symbol]?.market_session,
+        // when the market_session is pre/post/overnight. Preserve explicit null so a
+        // transition back to regular session clears a stale ext_price.
+        ext_price:
+          patch.ext_price !== undefined
+            ? patch.ext_price
+            : (prev[symbol]?.ext_price ?? null),
+        ext_change_pct:
+          patch.ext_change_pct !== undefined
+            ? patch.ext_change_pct
+            : (prev[symbol]?.ext_change_pct ?? null),
+        market_session:
+          patch.market_session !== undefined
+            ? patch.market_session
+            : prev[symbol]?.market_session,
         // REST polls don't carry bid/ask, so the last WS values must survive
         // the merge — carry them forward when a frame omits them.
         bid: patch.bid ?? prev[symbol]?.bid ?? null,
@@ -106,7 +123,42 @@ export function useWatchlistMarket({ symbols, enabled = true }: Options) {
       };
     }
 
-    function mergeQuotes(next: Record<string, WatchlistQuote>) {
+    function flushQuotes() {
+      flushFrame = null;
+      if (!hasPending) return;
+      const batch = pending;
+      pending = {};
+      hasPending = false;
+      setQuotes((prev) => {
+        const out = { ...prev };
+        for (const [symbol, patch] of Object.entries(batch)) {
+          out[symbol] = mergedQuote(prev, symbol, patch);
+        }
+        return out;
+      });
+    }
+
+    function queueQuote(symbol: string, patch: Partial<WatchlistQuote>) {
+      const merged: Record<string, unknown> = { ...pending[symbol] };
+      for (const [k, v] of Object.entries(patch)) {
+        if (k === "price" && (typeof v !== "number" || v <= 0)) continue;
+        if (k === "sparkline" && (!Array.isArray(v) || v.length === 0)) {
+          continue;
+        }
+        if (k === "ext_price" || k === "ext_change_pct") {
+          if (v !== undefined) merged[k] = v;
+        } else if (v != null) {
+          merged[k] = v;
+        }
+      }
+      pending[symbol] = merged as Partial<WatchlistQuote>;
+      hasPending = true;
+      if (isVisibleAndActive()) {
+        flushFrame ??= requestAnimationFrame(flushQuotes);
+      }
+    }
+
+    function mergeRestQuotes(next: Record<string, WatchlistQuote>) {
       // REST payloads never carry bid/ask (WS-only fields) — a plain spread
       // would wipe them on every 20s poll, blanking the Bid/Ask/Sprd columns.
       setQuotes((prev) => {
@@ -122,11 +174,24 @@ export function useWatchlistMarket({ symbols, enabled = true }: Options) {
       });
     }
 
+    function mergeWsQuotes(next: Record<string, Partial<WatchlistQuote>>) {
+      // Shared mux `quotes` snapshots fire whenever ANY widget changes its
+      // subscription; merge over `prev[sym]` so REST-only columns (sparkline,
+      // rvol, day range, etc.) are never wiped by a WS snapshot.
+      setQuotes((prev) => {
+        const out = { ...prev };
+        for (const [sym, q] of Object.entries(next)) {
+          out[sym] = mergedQuote(prev, sym, q);
+        }
+        return out;
+      });
+    }
+
     async function refreshMarket() {
       try {
         const data = await fetchWatchlistMarket(symbolList);
         if (!cancelled) {
-          mergeQuotes(data.quotes);
+          mergeRestQuotes(data.quotes);
           setSpyChangePct(data.spyChangePct);
         }
       } catch {
@@ -136,72 +201,69 @@ export function useWatchlistMarket({ symbols, enabled = true }: Options) {
       }
     }
 
-    function connect() {
-      if (cancelled) return;
-      ws = new WebSocket(marketWsUrl());
+    flushControlRef.current = {
+      flushNow: () => {
+        cancelPendingRaf();
+        flushQuotes();
+      },
+      cancelRaf: cancelPendingRaf,
+    };
 
-      ws.onopen = () => {
-        if (cancelled) return;
-        setLive(true);
-        ws?.send(
-          JSON.stringify({ action: "subscribe", symbols: symbolList }),
-        );
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data) as {
-            type?: string;
-            symbol?: string;
-            quotes?: Record<string, WatchlistQuote>;
-            price?: number;
-            change_pct?: number;
-            sparkline?: number[];
-            ext_price?: number | null;
-            ext_change_pct?: number | null;
-            market_session?: WatchlistQuote["market_session"];
-            bid?: number | null;
-            ask?: number | null;
-            live?: boolean;
-          };
-          if (msg.type === "quotes" && msg.quotes) {
-            mergeQuotes(msg.quotes);
-            setLive(Boolean(msg.live));
-            setLoading(false);
-          }
-          if (msg.type === "quote" && msg.symbol) {
-            queueQuote(msg.symbol, {
-              price: msg.price,
-              change_pct: msg.change_pct,
-              sparkline: msg.sparkline,
-              ext_price: msg.ext_price,
-              ext_change_pct: msg.ext_change_pct,
-              market_session: msg.market_session,
-              bid: msg.bid,
-              ask: msg.ask,
-            });
-            setLive(true);
-            setLoading(false);
-          }
-        } catch {
-          // Ignore malformed frames.
-        }
-      };
-
-      ws.onclose = () => {
-        if (cancelled) return;
-        setLive(false);
-        reconnectTimer = setTimeout(connect, RECONNECT_MS);
-      };
-
-      ws.onerror = () => {
-        ws?.close();
-      };
+    const onVisibilityChange = () => {
+      if (isVisibleAndActive()) {
+        cancelPendingRaf();
+        flushQuotes();
+      } else {
+        cancelPendingRaf();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
     }
 
     setLoading(true);
     refreshMarket();
-    connect();
+
+    const mux = getMarketWsMux();
+    if (mux.isLive()) setLive(true);
+
+    const handle = mux.subscribe({
+      symbols: symbolList,
+      onOpen: () => {
+        if (!cancelled) setLive(true);
+      },
+      onClose: () => {
+        if (!cancelled) setLive(false);
+      },
+      onQuotes: (incoming, isLive) => {
+        if (cancelled) return;
+        if (isVisibleAndActive()) {
+          mergeWsQuotes(incoming);
+        } else {
+          for (const [sym, q] of Object.entries(incoming)) {
+            queueQuote(sym, q);
+          }
+        }
+        setLive(Boolean(isLive));
+        setLoading(false);
+      },
+      onQuote: (sym, frame) => {
+        if (cancelled) return;
+        queueQuote(sym, {
+          price: frame.price,
+          change_pct: frame.change_pct,
+          sparkline: frame.sparkline,
+          ext_price: frame.ext_price,
+          ext_change_pct: frame.ext_change_pct,
+          market_session: frame.market_session,
+          bid: frame.bid,
+          ask: frame.ask,
+        });
+        setLive(true);
+        setLoading(false);
+      },
+    });
+
     sparkTimer = setInterval(() => {
       if (!pageActiveRef.current) return;
       refreshMarket();
@@ -209,12 +271,31 @@ export function useWatchlistMarket({ symbols, enabled = true }: Options) {
 
     return () => {
       cancelled = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
+      flushControlRef.current = null;
       if (sparkTimer) clearInterval(sparkTimer);
-      if (flushFrame != null) cancelAnimationFrame(flushFrame);
-      ws?.close();
+      cancelPendingRaf();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      handle.unsubscribe();
     };
   }, [enabled, key]);
+
+  // Flush any ticks accumulated while hidden the instant this page becomes
+  // active (or cancel any pending rAF when leaving the page).
+  useEffect(() => {
+    pageActiveRef.current = pageActive;
+    const ctrl = flushControlRef.current;
+    if (!ctrl) return;
+    if (
+      pageActive &&
+      (typeof document === "undefined" || !document.hidden)
+    ) {
+      ctrl.flushNow();
+    } else {
+      ctrl.cancelRaf();
+    }
+  }, [pageActive]);
 
   return { quotes, spyChangePct, live, loading };
 }
