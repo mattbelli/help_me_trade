@@ -13,7 +13,7 @@
 
 use crate::gauge::GAUGE_UNDERLYINGS;
 use crate::intraday::classify_direction;
-use crate::print::Dir;
+use crate::print::{is_index_megacap, Dir};
 use crate::runner::QUOTE_STALE_MS;
 use chrono::{Datelike, NaiveTime, TimeZone};
 use chrono_tz::America::New_York;
@@ -21,12 +21,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const QUOTE_CAP: usize = 1_000; // measured: 2,000 → 405 "symbol limit exceeded"
-pub const GAUGE_RESERVE: usize = 300; // slots held for gauge::GAUGE_UNDERLYINGS
+pub const GAUGE_RESERVE: usize = 300; // slots held for gauge::GAUGE_UNDERLYINGS during gauge windows
+pub const MAX_SLOTS_PER_UNDERLYING_MIDDAY: usize = 40;
+pub const MAX_SLOTS_PER_UNDERLYING_GAUGE: usize = 80;
+pub const MAX_INDEX_SLOTS_MIDDAY: usize = 250;
+pub const MAX_INDEX_SLOTS_GAUGE: usize = 450;
 pub const CANDIDATE_USD: f64 = 25_000.0;
 pub const RERANK_EVERY_NS: i64 = 5_000_000_000;
 const HALF_LIFE_NS: f64 = 300e9;
-const EVICT_RATIO: f64 = 1.5;
-const MIN_DWELL_NS: i64 = 60_000_000_000;
+const EVICT_RATIO: f64 = 1.25;
+const MIN_DWELL_NS: i64 = 30_000_000_000;
 const POOL_FLOOR_USD: f64 = 1_000.0; // a candidate decayed below this leaves the pool (re-enters on heat)
 const RING: usize = 4;
 const STALE_NS: i64 = QUOTE_STALE_MS * 1_000_000;
@@ -72,6 +76,30 @@ pub fn in_quote_hours(now_ns: i64) -> bool {
     crate::calendar::is_trading_day(dt.date_naive())
         && NaiveTime::from_hms_opt(9, 30, 0).unwrap() <= tod
         && tod < NaiveTime::from_hms_opt(16, 15, 0).unwrap()
+}
+
+/// Open/close pressure-gauge windows with a 5-min buffer around `gauge::WINDOWS`
+/// (`09:30–10:00` and `15:30–16:00` ET): `[09:25, 10:05)` and `[15:25, 16:05)` ET
+/// on NYSE trading days.
+pub fn in_gauge_window(now_ns: i64) -> bool {
+    let dt = New_York.timestamp_nanos(now_ns);
+    if !crate::calendar::is_trading_day(dt.date_naive()) {
+        return false;
+    }
+    let tod = dt.time();
+    let open_lo = NaiveTime::from_hms_opt(9, 25, 0).unwrap();
+    let open_hi = NaiveTime::from_hms_opt(10, 5, 0).unwrap();
+    let close_lo = NaiveTime::from_hms_opt(15, 25, 0).unwrap();
+    let close_hi = NaiveTime::from_hms_opt(16, 5, 0).unwrap();
+    (open_lo <= tod && tod < open_hi) || (close_lo <= tod && tod < close_hi)
+}
+
+fn is_eligible_expiry(sym: &str, today: u32, allow_gauge_0dte: bool) -> bool {
+    match expiry_yymmdd(sym) {
+        Some(e) if e < today => false,
+        Some(e) if e == today => allow_gauge_0dte && is_gauge(sym),
+        _ => true,
+    }
 }
 
 /// `in_quote_hours` per trade: one integer compare against the cached
@@ -206,6 +234,7 @@ pub struct BookStats {
     pub none_before: u64,
     pub stale: u64,
     pub bad_book: u64,
+    pub filtered_heat_trades: u64,
 }
 
 pub struct QuoteBook {
@@ -215,6 +244,9 @@ pub struct QuoteBook {
     day: u32,
     day_lo: i64,
     day_hi: i64,
+    eval_day: u32,
+    gauge_window: bool,
+    last_heat_ns: i64,
     pub m: BookStats,
     last_line: BookStats,
 }
@@ -234,6 +266,9 @@ impl QuoteBook {
             day: 0,
             day_lo: 0,
             day_hi: 0,
+            eval_day: 0,
+            gauge_window: false,
+            last_heat_ns: 0,
             m: BookStats::default(),
             last_line: BookStats::default(),
         }
@@ -263,6 +298,7 @@ impl QuoteBook {
             return;
         }
         self.day = yymmdd;
+        self.eval_day = self.eval_day.max(yymmdd);
         let (slots, pool) = (&self.slots, &self.pool);
         self.contracts.retain(|k, _| slots.contains_key(k) || pool.contains(k));
         for c in self.contracts.values_mut() {
@@ -275,32 +311,61 @@ impl QuoteBook {
 
     /// Per Alpaca trade, O(1): heat + candidacy, tick test, pre-trade quote.
     /// Returns the shadow directions and the usable pre-trade book itself.
+    #[allow(dead_code)]
     pub fn on_trade(&mut self, sym: &str, t_ns: i64, cents: i64, size: i64) -> (Shadow, Option<Quote>) {
+        self.on_trade_with_eligibility(sym, t_ns, cents, size, true)
+    }
+
+    /// Per Alpaca trade with explicit heat eligibility: multileg and hygiene-excluded
+    /// prints still run `roll_day` and read the pre-trade quote if already slotted,
+    /// but never heat a contract, enter `pool`, or advance `last_heat_ns`.
+    pub fn on_trade_with_eligibility(
+        &mut self,
+        sym: &str,
+        t_ns: i64,
+        cents: i64,
+        size: i64,
+        heat_eligible: bool,
+    ) -> (Shadow, Option<Quote>) {
         self.roll_day(t_ns);
-        let prem = (cents * size) as f64; // $ = price × size × 100 = cents × size
-        if !self.contracts.contains_key(sym) {
-            self.contracts.insert(sym.into(), Contract { heat: 0.0, heat_t: t_ns, cand: false, last_cents: 0, tick: Dir::Undetermined });
-        }
-        let c = self.contracts.get_mut(sym).unwrap();
-        c.heat = c.heat * decay(t_ns - c.heat_t) + prem;
-        c.heat_t = c.heat_t.max(t_ns);
-        if !c.cand && (prem >= CANDIDATE_USD || c.heat >= CANDIDATE_USD) {
-            c.cand = true;
-            self.pool.insert(sym.into());
-        }
-        let tick = if c.last_cents == 0 {
-            Dir::Undetermined
-        } else if cents > c.last_cents {
-            Dir::Buy
-        } else if cents < c.last_cents {
-            Dir::Sell
+        let tick = if heat_eligible {
+            let prem = (cents.max(0) as f64) * (size.max(0) as f64); // $ = price × size × 100 = cents × size
+            let inc = prem.sqrt();
+            let candidate_heat = CANDIDATE_USD.sqrt();
+            if !self.contracts.contains_key(sym) {
+                self.contracts.insert(
+                    sym.into(),
+                    Contract { heat: 0.0, heat_t: t_ns, cand: false, last_cents: 0, tick: Dir::Undetermined },
+                );
+            }
+            let c = self.contracts.get_mut(sym).unwrap();
+            c.heat = c.heat * decay(t_ns - c.heat_t) + inc;
+            c.heat_t = c.heat_t.max(t_ns);
+            if prem > 0.0 && (in_quote_hours(t_ns) || self.last_heat_ns == 0) {
+                self.last_heat_ns = self.last_heat_ns.max(t_ns);
+            }
+            if !c.cand && (prem >= CANDIDATE_USD || c.heat >= candidate_heat) {
+                c.cand = true;
+                self.pool.insert(sym.into());
+            }
+            let tick = if c.last_cents == 0 {
+                Dir::Undetermined
+            } else if cents > c.last_cents {
+                Dir::Buy
+            } else if cents < c.last_cents {
+                Dir::Sell
+            } else {
+                c.tick
+            };
+            if cents > 0 {
+                c.last_cents = cents;
+                c.tick = tick;
+            }
+            tick
         } else {
-            c.tick
+            self.m.filtered_heat_trades += 1;
+            self.contracts.get(sym).map(|c| c.tick).unwrap_or(Dir::Undetermined)
         };
-        if cents > 0 {
-            c.last_cents = cents;
-            c.tick = tick;
-        }
         let px = cents as f64 / 100.0;
         let mut book = None;
         let (quote, arrival) = match self.slots.get(sym) {
@@ -346,13 +411,28 @@ impl QuoteBook {
     /// Re-rank the slots; returns (unsubscribe, subscribe), to be sent in that
     /// order so the server-side set never exceeds QUOTE_CAP. Hysteresis is an
     /// incumbency bonus: incumbents rank at heat × EVICT_RATIO, and one inside
-    /// its dwell ranks above everything.
+    /// its dwell ranks above non-dwell candidates (still respecting regime caps).
     pub fn rerank(&mut self, now_ns: i64) -> (Vec<String>, Vec<String>) {
         self.m.reranks += 1;
         let today = et_yymmdd(now_ns);
+        self.eval_day = today;
+        let gauge_win = in_gauge_window(now_ns);
+        self.gauge_window = gauge_win;
+        let active_gauge_reserve = if gauge_win { GAUGE_RESERVE } else { 0 };
+        let max_per_root = if gauge_win {
+            MAX_SLOTS_PER_UNDERLYING_GAUGE
+        } else {
+            MAX_SLOTS_PER_UNDERLYING_MIDDAY
+        };
+        let max_index = if gauge_win {
+            MAX_INDEX_SLOTS_GAUGE
+        } else {
+            MAX_INDEX_SLOTS_MIDDAY
+        };
+        let pool_floor_heat = POOL_FLOOR_USD.sqrt();
         let mut dropped = Vec::new();
         for k in &self.pool {
-            if !self.slots.contains_key(k) && self.heat_at(k, now_ns) < POOL_FLOOR_USD {
+            if !self.slots.contains_key(k) && self.heat_at(k, now_ns) < pool_floor_heat {
                 dropped.push(k.clone());
             }
         }
@@ -362,55 +442,122 @@ impl QuoteBook {
                 c.cand = false;
             }
         }
-        // (effective, incumbent, gauge, sym)
-        let mut ranked: Vec<(f64, bool, bool, &str)> = Vec::with_capacity(self.pool.len() + self.slots.len());
+        struct Cand<'a> {
+            dwell: bool,
+            eff: f64,
+            incumbent: bool,
+            gauge: bool,
+            index: bool,
+            root: &'a str,
+            sym: &'a str,
+        }
+        let mut ranked: Vec<Cand<'_>> = Vec::with_capacity(self.pool.len() + self.slots.len());
         for (k, s) in &self.slots {
-            if expiry_yymmdd(k).is_some_and(|e| e < today) {
+            if !is_eligible_expiry(k, today, gauge_win) {
                 continue;
             }
-            let eff = if now_ns - s.since_ns < MIN_DWELL_NS { f64::INFINITY } else { self.heat_at(k, now_ns) * EVICT_RATIO };
-            ranked.push((eff, true, is_gauge(k), k));
+            let r = root(k);
+            let dwell = now_ns - s.since_ns < MIN_DWELL_NS;
+            let eff = self.heat_at(k, now_ns) * EVICT_RATIO;
+            ranked.push(Cand {
+                dwell,
+                eff,
+                incumbent: true,
+                gauge: is_gauge(k),
+                index: is_index_megacap(r),
+                root: r,
+                sym: k,
+            });
         }
         for k in &self.pool {
-            if self.slots.contains_key(k) || expiry_yymmdd(k).is_some_and(|e| e < today) {
+            if self.slots.contains_key(k) || !is_eligible_expiry(k, today, gauge_win) {
                 continue;
             }
             let h = self.heat_at(k, now_ns);
             if h > 0.0 {
-                ranked.push((h, false, is_gauge(k), k));
+                let r = root(k);
+                ranked.push(Cand {
+                    dwell: false,
+                    eff: h,
+                    incumbent: false,
+                    gauge: is_gauge(k),
+                    index: is_index_megacap(r),
+                    root: r,
+                    sym: k,
+                });
             }
         }
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)).then(a.3.cmp(b.3)));
+        ranked.sort_by(|a, b| {
+            b.dwell
+                .cmp(&a.dwell)
+                .then(b.eff.total_cmp(&a.eff))
+                .then(b.incumbent.cmp(&a.incumbent))
+                .then(a.sym.cmp(b.sym))
+        });
         let mut take = vec![false; ranked.len()];
-        let mut n = 0;
-        let mut n_gauge = 0;
-        for (i, r) in ranked.iter().enumerate() {
-            if r.0.is_infinite() && n < QUOTE_CAP {
-                take[i] = true;
-                n += 1;
-                n_gauge += r.2 as usize;
-            }
-        }
-        for (i, r) in ranked.iter().enumerate() {
-            if n_gauge >= GAUGE_RESERVE || n >= QUOTE_CAP {
-                break;
-            }
-            if !take[i] && r.2 {
-                take[i] = true;
-                n += 1;
-                n_gauge += 1;
-            }
-        }
-        for (i, _) in ranked.iter().enumerate() {
+        let mut per_root: HashMap<&str, usize> = HashMap::new();
+        let mut n = 0usize;
+        let mut n_gauge = 0usize;
+        let mut n_index = 0usize;
+
+        let can_take = |c: &Cand<'_>, per_root: &HashMap<&str, usize>, n_index: usize| -> bool {
+            per_root.get(c.root).copied().unwrap_or(0) < max_per_root
+                && (!c.index || n_index < max_index)
+        };
+
+        // Pass 1: dwell-locked incumbents (honoring active caps so regime transitions converge immediately)
+        for (i, c) in ranked.iter().enumerate() {
             if n >= QUOTE_CAP {
                 break;
             }
-            if !take[i] {
+            if c.dwell && can_take(c, &per_root, n_index) {
                 take[i] = true;
                 n += 1;
+                n_gauge += c.gauge as usize;
+                n_index += c.index as usize;
+                *per_root.entry(c.root).or_default() += 1;
             }
         }
-        let desired: HashSet<&str> = ranked.iter().zip(&take).filter(|(_, t)| **t).map(|(r, _)| r.3).collect();
+        // Pass 2: gauge reserve (open/close windows only), respecting caps
+        if active_gauge_reserve > 0 {
+            for (i, c) in ranked.iter().enumerate() {
+                if n_gauge >= active_gauge_reserve || n >= QUOTE_CAP {
+                    break;
+                }
+                if !take[i] && c.gauge && can_take(c, &per_root, n_index) {
+                    take[i] = true;
+                    n += 1;
+                    n_gauge += 1;
+                    n_index += c.index as usize;
+                    *per_root.entry(c.root).or_default() += 1;
+                }
+            }
+        }
+        // Pass 3: general heat fill respecting caps
+        for (i, c) in ranked.iter().enumerate() {
+            if n >= QUOTE_CAP {
+                break;
+            }
+            if !take[i] && can_take(c, &per_root, n_index) {
+                take[i] = true;
+                n += 1;
+                n_index += c.index as usize;
+                *per_root.entry(c.root).or_default() += 1;
+            }
+        }
+        // Pass 4: unused-budget fallback — never leave slots sitting empty if capped eligible candidates remain
+        if n < QUOTE_CAP {
+            for (i, _) in ranked.iter().enumerate() {
+                if n >= QUOTE_CAP {
+                    break;
+                }
+                if !take[i] {
+                    take[i] = true;
+                    n += 1;
+                }
+            }
+        }
+        let desired: HashSet<&str> = ranked.iter().zip(&take).filter(|(_, t)| **t).map(|(r, _)| r.sym).collect();
         let unsub: Vec<String> = self.slots.keys().filter(|k| !desired.contains(&***k)).map(|k| k.to_string()).collect();
         let sub: Vec<String> = desired.iter().filter(|k| !self.slots.contains_key(**k)).map(|k| k.to_string()).collect();
         for k in &unsub {
@@ -426,12 +573,21 @@ impl QuoteBook {
     }
 
     /// The quoted set with heat → `path` (atomic), so a restart or a new
-    /// morning opens with quotes instead of an empty book.
+    /// morning opens with quotes instead of an empty book. Outside quote hours,
+    /// heat is evaluated at `last_heat_ns` so post-close saves never decay EOD
+    /// rankings to `0.0`.
     pub fn save(&self, path: &Path, now_ns: i64) -> std::io::Result<()> {
-        let mut rows: Vec<(f64, &str)> = self.slots.keys().map(|k| (self.heat_at(k, now_ns), &**k)).collect();
+        let eval_ns = if in_quote_hours(now_ns) {
+            now_ns
+        } else if self.last_heat_ns > 0 {
+            self.last_heat_ns
+        } else {
+            now_ns
+        };
+        let mut rows: Vec<(f64, &str)> = self.slots.keys().map(|k| (self.heat_at(k, eval_ns), &**k)).collect();
         rows.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
         let rows: Vec<serde_json::Value> = rows.iter().map(|(h, s)| serde_json::json!({"s": s, "h": (h * 100.0).round() / 100.0})).collect();
-        let body = serde_json::json!({"saved_ns": now_ns, "contracts": rows}).to_string();
+        let body = serde_json::json!({"saved_ns": now_ns, "eval_ns": eval_ns, "contracts": rows}).to_string();
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, body)?;
         std::fs::rename(&tmp, path)
@@ -443,6 +599,7 @@ impl QuoteBook {
     pub fn seed(&mut self, path: &Path, now_ns: i64) -> std::io::Result<(usize, usize)> {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
         let today = et_yymmdd(now_ns);
+        self.eval_day = self.eval_day.max(today);
         let (mut kept, mut expired) = (0, 0);
         for row in v["contracts"].as_array().into_iter().flatten() {
             let (Some(s), Some(h)) = (row["s"].as_str(), row["h"].as_f64()) else { continue };
@@ -461,13 +618,28 @@ impl QuoteBook {
             self.slots.insert(s.into(), Slot { since_ns: now_ns, ring: Ring::default() });
             kept += 1;
         }
+        if kept > 0 {
+            self.last_heat_ns = self.last_heat_ns.max(now_ns);
+        }
         Ok((kept, expired))
     }
 
     pub fn json(&self) -> serde_json::Value {
         let m = &self.m;
+        let set = self.slots.len();
+        let gauge_set = self.slots.keys().filter(|k| is_gauge(k)).count();
+        let index_set = self.slots.keys().filter(|k| is_index_megacap(root(k))).count();
+        let single_name_set = set.saturating_sub(index_set);
+        let zero_dte_set = if self.eval_day > 0 {
+            self.slots.keys().filter(|k| expiry_yymmdd(k) == Some(self.eval_day)).count()
+        } else {
+            0
+        };
         serde_json::json!({
-            "set": self.slots.len(), "gauge_set": self.slots.keys().filter(|k| is_gauge(k)).count(),
+            "set": set, "gauge_set": gauge_set,
+            "index_set": index_set, "single_name_set": single_name_set,
+            "zero_dte_set": zero_dte_set, "gauge_window": self.gauge_window,
+            "filtered_heat_trades": m.filtered_heat_trades,
             "pool": self.pool.len(), "contracts": self.contracts.len(),
             "reranks": m.reranks, "subs": m.subs, "unsubs": m.unsubs, "server_errors": m.server_errors,
             "acked_quotes": m.acked_quotes, "quotes": m.quotes, "stray_quotes": m.stray_quotes,
@@ -478,11 +650,21 @@ impl QuoteBook {
     /// The 60 s stats-line tail: churn since the last line + pre-trade outcomes.
     pub fn line(&mut self) -> String {
         let (m, l) = (&self.m, &self.last_line);
+        let set = self.slots.len();
+        let gauge_set = self.slots.keys().filter(|k| is_gauge(k)).count();
+        let index_set = self.slots.keys().filter(|k| is_index_megacap(root(k))).count();
+        let single_name_set = set.saturating_sub(index_set);
+        let zero_dte_set = if self.eval_day > 0 {
+            self.slots.keys().filter(|k| expiry_yymmdd(k) == Some(self.eval_day)).count()
+        } else {
+            0
+        };
         let quoted = (m.usable + m.none_before + m.stale + m.bad_book).max(1) as f64;
         let s = format!(
-            "quotes: set={} gauge={} pool={} subs+={} unsubs+={} q_msgs+={} stray+={} err={} acked={} | pretrade usable={} none_before={:.1}% stale={:.1}% bad_book={:.1}% unquoted={}",
-            self.slots.len(), self.slots.keys().filter(|k| is_gauge(k)).count(), self.pool.len(),
-            m.subs - l.subs, m.unsubs - l.unsubs, m.quotes - l.quotes, m.stray_quotes - l.stray_quotes,
+            "quotes: set={} gauge={} idx={} sn={} 0dte={} pool={} subs+={} unsubs+={} filt={} q_msgs+={} stray+={} err={} acked={} | pretrade usable={} none_before={:.1}% stale={:.1}% bad_book={:.1}% unquoted={}",
+            set, gauge_set, index_set, single_name_set, zero_dte_set, self.pool.len(),
+            m.subs - l.subs, m.unsubs - l.unsubs, m.filtered_heat_trades,
+            m.quotes - l.quotes, m.stray_quotes - l.stray_quotes,
             m.server_errors, m.acked_quotes.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
             m.usable, 100.0 * m.none_before as f64 / quoted, 100.0 * m.stale as f64 / quoted, 100.0 * m.bad_book as f64 / quoted, m.no_ring,
         );
@@ -627,9 +809,21 @@ mod tests {
     use super::*;
 
     const S: i64 = 1_000_000_000;
-    // Tue 2026-08-18 10:00 ET
+    // Tue 2026-08-18 h:m ET
+    fn et(h: u32, m: u32) -> i64 {
+        New_York.with_ymd_and_hms(2026, 8, 18, h, m, 0).unwrap().timestamp_nanos_opt().unwrap()
+    }
+
+    // Tue 2026-08-18 10:00 ET (inside open gauge window [09:25, 10:05))
     fn t0() -> i64 {
-        New_York.with_ymd_and_hms(2026, 8, 18, 10, 0, 0).unwrap().timestamp_nanos_opt().unwrap()
+        et(10, 0)
+    }
+
+    // Deterministic 3-letter alphabetic non-gauge/non-index root ("XAA".."XZZ")
+    fn sn_root(k: usize) -> String {
+        let a = (b'A' + ((k / 26) % 26) as u8) as char;
+        let b = (b'A' + (k % 26) as u8) as char;
+        format!("X{a}{b}")
     }
 
     impl Ring {
@@ -722,23 +916,29 @@ mod tests {
     #[test]
     fn allocator_caps_diffs_and_reserves_gauge_slots() {
         let mut b = QuoteBook::new();
-        let t = t0();
-        // 1,200 hot single names + 400 gauge contracts, all candidates
+        let t = t0(); // 10:00 ET — inside open gauge window
+        // 1,200 hot single names spread across 30 alphabetic roots (40 each <= 80 cap)
+        // + 400 gauge contracts spread across 5 gauge roots (80 each == gauge root cap)
+        let gauge_roots = ["SPY", "QQQ", "IWM", "TSLA", "NVDA"];
         for i in 0..1200 {
-            heat(&mut b, &sym("ABC", i), t, 1_000_000 + i as i64 * 1_000);
+            let r = sn_root(i % 30);
+            heat(&mut b, &sym(&r, i), t, 1_000_000 + i as i64 * 1_000);
         }
-        for i in 0..400 {
-            heat(&mut b, &sym("SPY", i), t, 30_000);
+        for (gi, gr) in gauge_roots.iter().enumerate() {
+            for i in 0..80 {
+                heat(&mut b, &sym(gr, gi * 100 + i), t, 30_000);
+            }
         }
-        heat(&mut b, &sym("XYZ", 0), t, 10_000); // below the candidate line → never quoted
+        heat(&mut b, &sym("XYZ", 0), t, 10_000); // below candidate line → never quoted
         let (unsub, sub) = b.rerank(t);
         assert!(unsub.is_empty());
         assert_eq!(sub.len(), QUOTE_CAP);
         assert_eq!(b.slots.len(), QUOTE_CAP);
         assert_eq!(b.slots.keys().filter(|k| is_gauge(k)).count(), GAUGE_RESERVE);
         assert!(!b.slots.contains_key(sym("XYZ", 0).as_str()));
-        // the 700 general slots went to the hottest names
-        assert!(b.slots.contains_key(sym("ABC", 1199).as_str()) && !b.slots.contains_key(sym("ABC", 0).as_str()));
+        // hottest single names took the 700 general slots; coldest single names did not
+        assert!(b.slots.contains_key(sym(&sn_root(1199 % 30), 1199).as_str()));
+        assert!(!b.slots.contains_key(sym(&sn_root(0), 0).as_str()));
         // nothing changed → empty diff
         let (unsub, sub) = b.rerank(t + RERANK_EVERY_NS);
         assert!(unsub.is_empty() && sub.is_empty());
@@ -748,12 +948,16 @@ mod tests {
     #[test]
     fn hysteresis_and_dwell() {
         let mut b = QuoteBook::new();
-        let t = t0();
+        let t = et(11, 0); // midday (outside gauge window)
+        // Spread 1,000 incumbents across 30 distinct single-name roots (~34 each < 40 cap)
+        // so hysteresis + dwell are tested cleanly without per-root cap eviction.
         for i in 0..QUOTE_CAP {
-            heat(&mut b, &sym("ABC", i), t, 100_000);
+            let r = sn_root(i % 30);
+            heat(&mut b, &sym(&r, i), t, 100_000);
         }
         b.rerank(t);
-        // a newcomer at 1.4× can't evict anyone; at 2× it can — but only after the dwell
+        // sqrt(140k) ≈ 374.17 < 1.25 * sqrt(100k) ≈ 395.28 → cannot evict
+        // sqrt(200k) ≈ 447.21 > 395.28 → can evict, but only after MIN_DWELL_NS (30s)
         heat(&mut b, &sym("NEW", 0), t, 140_000);
         let (u, s) = b.rerank(t + MIN_DWELL_NS);
         assert!(u.is_empty() && s.is_empty());
@@ -766,7 +970,7 @@ mod tests {
         assert_eq!(b.slots.len(), QUOTE_CAP);
         // an expired incumbent is dropped and its slot refilled
         let mut b = QuoteBook::new();
-        let old = "ABC260817C00100000"; // expired the day before t0
+        let old = "ABC260817C00100000"; // expired the day before t
         b.slots.insert(old.into(), Slot { since_ns: 0, ring: Ring::default() });
         heat(&mut b, &sym("ABC", 0), t, 50_000);
         let (u, s) = b.rerank(t);
@@ -788,10 +992,282 @@ mod tests {
         let (kept, expired) = b2.seed(&path, t + 3600 * S).unwrap();
         assert_eq!((kept, expired), (3, 1));
         assert_eq!(b2.slots.len(), 3);
-        assert!((b2.heat_at(&sym("SPY", 2), t + 3600 * S) - 150_000.0).abs() < 1.0);
+        let expected_heat = (150_000.0_f64).sqrt();
+        assert!((b2.heat_at(&sym("SPY", 2), t + 3600 * S) - expected_heat).abs() < 0.05);
         // seeded slots are subscribed on connect and survive a quiet re-rank
         let (u, s) = b2.rerank(t + 3600 * S + MIN_DWELL_NS);
         assert!(u.is_empty() && s.is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn multileg_and_hygiene_prints_do_not_heat_or_enter_pool() {
+        use crate::print::{is_hygiene_code, is_multileg_code};
+        let mut b = QuoteBook::new();
+        let t = et(11, 0);
+        // Verify shared single-source-of-truth helpers
+        for c in ["f", "s"] {
+            assert!(is_multileg_code(c));
+            assert!(!is_hygiene_code(c));
+        }
+        for c in ["C", "A"] {
+            assert!(is_hygiene_code(c));
+            assert!(!is_multileg_code(c));
+        }
+        for c in ["", "a", "I", "fs"] {
+            assert!(!is_multileg_code(c) && !is_hygiene_code(c));
+        }
+
+        // Giant $5M multileg/hygiene trades on unquoted contracts never add heat or enter pool
+        for (i, cond) in ["f", "s", "C", "A"].iter().enumerate() {
+            let s = sym("SPXW", i);
+            let elig = !is_multileg_code(cond) && !is_hygiene_code(cond);
+            assert!(!elig);
+            let (sh, q) = b.on_trade_with_eligibility(&s, t + i as i64, 5_000, 1_000, elig);
+            assert_eq!(sh, Shadow::default());
+            assert_eq!(q, None);
+            assert_eq!(b.heat_at(&s, t + i as i64), 0.0);
+        }
+        assert!(b.pool.is_empty());
+        assert_eq!(b.m.filtered_heat_trades, 4);
+
+        // If a contract IS already slotted, a filtered trade still reads its pre-trade quote
+        // without adding heat or modifying pool candidacy.
+        let slotted = sym("NVDA", 1);
+        heat(&mut b, &slotted, t, 50_000);
+        let heat_before = b.heat_at(&slotted, t);
+        b.rerank(t);
+        b.on_quote(&slotted, t + 1, 2.00, 2.10);
+        let (sh, q) = b.on_trade_with_eligibility(&slotted, t + 2, 210, 5_000, false);
+        assert_eq!(sh.quote, Some(Dir::Buy));
+        assert_eq!(q, Some(Quote { t_ns: t + 1, bid: 2.00, ask: 2.10 }));
+        assert!(b.heat_at(&slotted, t + 2) <= heat_before);
+        assert_eq!(b.m.filtered_heat_trades, 5);
+        assert_eq!(b.json()["filtered_heat_trades"], 5);
+        let line = b.line();
+        assert!(line.contains("filt=5"), "{line}");
+    }
+
+    #[test]
+    fn midday_enforces_caps_zero_gauge_reserve_0dte_prune_and_pass4_fallback() {
+        let t_mid = et(11, 0);
+        assert!(!in_gauge_window(t_mid));
+
+        // 1. Midday caps: per-underlying <= 40, index <= 250, 0DTE dropped even if dwell-locked
+        let mut b = QuoteBook::new();
+        let g0 = "SPY260818C00640000"; // 0DTE gauge
+        let sn0 = "XAA260818C00100000"; // 0DTE non-gauge
+        b.slots.insert(g0.into(), Slot { since_ns: t_mid - 5 * S, ring: Ring::default() });
+        b.slots.insert(sn0.into(), Slot { since_ns: t_mid - 5 * S, ring: Ring::default() });
+        heat(&mut b, g0, t_mid, 10_000_000);
+        heat(&mut b, sn0, t_mid, 10_000_000);
+
+        // 6 index roots × 100 hot contracts ($5M) + 1 hot single name × 100 ($5M)
+        // + 25 other single-name roots × 35 ($100k) = 875 single-name contracts
+        for r in crate::print::INDEX_MEGACAP {
+            for i in 0..100 {
+                heat(&mut b, &sym(r, i), t_mid, 5_000_000);
+            }
+        }
+        for i in 0..100 {
+            heat(&mut b, &sym("XAA", i), t_mid, 5_000_000);
+        }
+        for rk in 1..=25 {
+            let r = sn_root(rk);
+            for i in 0..35 {
+                heat(&mut b, &sym(&r, i), t_mid, 100_000);
+            }
+        }
+        let (unsub, _) = b.rerank(t_mid);
+        assert_eq!(b.slots.len(), QUOTE_CAP);
+        assert!(unsub.contains(&g0.to_string()) && !b.slots.contains_key(g0), "gauge 0DTE dropped midday");
+        assert!(unsub.contains(&sn0.to_string()) && !b.slots.contains_key(sn0), "non-gauge 0DTE dropped midday");
+
+        let mut per_root: HashMap<&str, usize> = HashMap::new();
+        for k in b.slots.keys() {
+            *per_root.entry(root(k)).or_default() += 1;
+        }
+        for (r, cnt) in &per_root {
+            assert!(*cnt <= MAX_SLOTS_PER_UNDERLYING_MIDDAY, "root {r} got {cnt} > 40");
+        }
+        let idx_cnt = b.slots.keys().filter(|k| is_index_megacap(root(k))).count();
+        assert!(idx_cnt <= MAX_INDEX_SLOTS_MIDDAY, "index got {idx_cnt}");
+        assert_eq!(idx_cnt, 6 * MAX_SLOTS_PER_UNDERLYING_MIDDAY);
+        let j = b.json();
+        assert_eq!(j["gauge_window"], false);
+        assert_eq!(j["index_set"], idx_cnt);
+        assert_eq!(j["single_name_set"], QUOTE_CAP - idx_cnt);
+        assert_eq!(j["zero_dte_set"], 0);
+        let line = b.line();
+        assert!(line.contains(&format!("idx={idx_cnt}")) && line.contains("0dte=0"), "{line}");
+
+        // 2. Midday gauge_reserve == 0: weak gauge contracts are NOT reserved over hotter single names
+        let mut b2 = QuoteBook::new();
+        for rk in 0..30 {
+            let r = sn_root(rk);
+            for i in 0..35 {
+                heat(&mut b2, &sym(&r, i), t_mid, 500_000);
+            }
+        }
+        for gr in ["SPY", "QQQ", "TSLA", "NVDA"] {
+            for i in 0..40 {
+                heat(&mut b2, &sym(gr, i), t_mid, 30_000);
+            }
+        }
+        b2.rerank(t_mid);
+        assert_eq!(b2.slots.len(), QUOTE_CAP);
+        assert_eq!(b2.slots.keys().filter(|k| is_gauge(k)).count(), 0);
+
+        // 3. Pass 4 unused-budget fallback: quiet day with fewer non-index names still fills up to 1,000
+        let mut b3 = QuoteBook::new();
+        for i in 0..600 {
+            heat(&mut b3, &sym("SPY", i), t_mid, 200_000);
+        }
+        for i in 0..100 {
+            heat(&mut b3, &sym("XAA", i), t_mid, 100_000);
+        }
+        b3.rerank(t_mid);
+        assert_eq!(b3.slots.len(), 700, "Pass 4 fills all 700 eligible slots instead of stopping at 80");
+    }
+
+    #[test]
+    fn gauge_window_reserves_300_allows_gauge_0dte_and_caps_index_at_450() {
+        // Window boundary checks (trading day Tue 2026-08-18 + Saturday 2026-08-22)
+        assert!(!in_gauge_window(et(9, 24)));
+        assert!(in_gauge_window(et(9, 25)));
+        assert!(in_gauge_window(et(9, 30)));
+        assert!(in_gauge_window(et(10, 4)));
+        assert!(!in_gauge_window(et(10, 5)));
+        assert!(!in_gauge_window(et(15, 24)));
+        assert!(in_gauge_window(et(15, 25)));
+        assert!(in_gauge_window(et(15, 30)));
+        assert!(in_gauge_window(et(16, 4)));
+        assert!(!in_gauge_window(et(16, 5)));
+        let sat = New_York.with_ymd_and_hms(2026, 8, 22, 9, 30, 0).unwrap().timestamp_nanos_opt().unwrap();
+        assert!(!in_gauge_window(sat));
+
+        // Open gauge window (09:30 ET): index capped at 450 (6 × 80 = 480 > 450),
+        // gauge 0DTE allowed, non-gauge 0DTE blocked.
+        let t_open = et(9, 30);
+        let mut b = QuoteBook::new();
+        let gauge_0dte = "SPXW260818C06400000";
+        let nongauge_0dte = "XZZ260818C00100000";
+        heat(&mut b, gauge_0dte, t_open, 20_000_000);
+        heat(&mut b, nongauge_0dte, t_open, 20_000_000);
+        for r in crate::print::INDEX_MEGACAP {
+            for i in 0..80 {
+                heat(&mut b, &sym(r, i), t_open, 5_000_000);
+            }
+        }
+        for rk in 0..20 {
+            let r = sn_root(rk);
+            for i in 0..35 {
+                heat(&mut b, &sym(&r, i), t_open, 200_000);
+            }
+        }
+        b.rerank(t_open);
+        assert_eq!(b.slots.len(), QUOTE_CAP);
+        let idx_cnt = b.slots.keys().filter(|k| is_index_megacap(root(k))).count();
+        assert_eq!(idx_cnt, MAX_INDEX_SLOTS_GAUGE);
+        assert!(b.slots.contains_key(gauge_0dte), "gauge 0DTE allowed in open window");
+        assert!(!b.slots.contains_key(nongauge_0dte), "non-gauge 0DTE blocked even in gauge window");
+        let j = b.json();
+        assert_eq!(j["gauge_window"], true);
+        assert_eq!(j["index_set"], MAX_INDEX_SLOTS_GAUGE);
+        assert_eq!(j["single_name_set"], QUOTE_CAP - MAX_INDEX_SLOTS_GAUGE);
+        assert_eq!(j["zero_dte_set"], 1);
+
+        // Close gauge window (15:30 ET): reserves GAUGE_RESERVE (300) for weaker gauge names
+        let t_close = et(15, 30);
+        let mut b2 = QuoteBook::new();
+        for rk in 0..20 {
+            let r = sn_root(rk);
+            for i in 0..60 {
+                heat(&mut b2, &sym(&r, i), t_close, 5_000_000);
+            }
+        }
+        for gr in ["SPY", "QQQ", "IWM", "TSLA", "NVDA"] {
+            for i in 0..80 {
+                heat(&mut b2, &sym(gr, i), t_close, 30_000);
+            }
+        }
+        b2.rerank(t_close);
+        assert_eq!(b2.slots.len(), QUOTE_CAP);
+        assert_eq!(b2.slots.keys().filter(|k| is_gauge(k)).count(), GAUGE_RESERVE);
+    }
+
+    #[test]
+    fn sublinear_sqrt_heat_favors_repeated_sweeps_and_gates_10k() {
+        let mut b = QuoteBook::new();
+        let t = et(11, 0);
+
+        // Single $10k print: sqrt(10_000) = 100.0 < sqrt(25_000) ≈ 158.11 → not a candidate
+        let tiny = sym("XAA", 0);
+        heat(&mut b, &tiny, t, 10_000);
+        assert!(!b.pool.contains(tiny.as_str()));
+        // Repeated $10k sweep pushes cumulative sqrt heat to ~200.0 >= 158.11 → enters pool
+        heat(&mut b, &tiny, t + S, 10_000);
+        assert!(b.pool.contains(tiny.as_str()));
+
+        // Repeated $40k sweeps (6 × $40k = $240k total, sqrt heat ≈ 1,200)
+        // outrank a single $1M print (sqrt heat = 1,000) despite 4× smaller cumulative $
+        let swept = sym("XAB", 0);
+        let whale = sym("XAC", 0);
+        for k in 0..6 {
+            heat(&mut b, &swept, t + k * S, 40_000);
+        }
+        heat(&mut b, &whale, t + 5 * S, 1_000_000);
+        let eval = t + 6 * S;
+        assert!(
+            b.heat_at(&swept, eval) > b.heat_at(&whale, eval),
+            "swept={} whale={}",
+            b.heat_at(&swept, eval),
+            b.heat_at(&whale, eval),
+        );
+
+        // Fill 999 hotter contracts across 30 roots so swept and whale compete for the 1,000th slot
+        for i in 0..999 {
+            let r = sn_root(3 + (i % 30));
+            heat(&mut b, &sym(&r, i), eval, 4_000_000); // sqrt = 2,000
+        }
+        b.rerank(eval);
+        assert_eq!(b.slots.len(), QUOTE_CAP);
+        assert!(b.slots.contains_key(swept.as_str()), "repeated $40k sweeps should win slot");
+        assert!(!b.slots.contains_key(whale.as_str()), "single $1M print should lose to repeated sweeps");
+    }
+
+    #[test]
+    fn post_close_save_preserves_nonzero_eod_heats() {
+        let mut b = QuoteBook::new();
+        let t_eod = et(16, 0); // inside quote hours
+        let t_after = et(18, 0); // 2h after close = 24 half-lives
+        assert!(in_quote_hours(t_eod));
+        assert!(!in_quote_hours(t_after));
+
+        let c1 = sym("NVDA", 1);
+        let c2 = sym("TSLA", 2);
+        let c3 = sym("AAPL", 3);
+        heat(&mut b, &c1, t_eod, 50_000);
+        heat(&mut b, &c2, t_eod, 100_000);
+        heat(&mut b, &c3, t_eod, 200_000);
+        b.rerank(t_eod);
+
+        let path = std::env::temp_dir().join(format!("flow_quote_heat_eod_{}.json", std::process::id()));
+        b.save(&path, t_after).unwrap();
+
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let contracts = saved["contracts"].as_array().unwrap();
+        assert_eq!(contracts.len(), 3);
+        for row in contracts {
+            assert!(row["h"].as_f64().unwrap() > 100.0, "post-close save decayed heat: {row}");
+        }
+
+        let mut b2 = QuoteBook::new();
+        let (kept, expired) = b2.seed(&path, t_after).unwrap();
+        assert_eq!((kept, expired), (3, 0));
+        assert!((b2.heat_at(&c1, t_after) - 50_000.0_f64.sqrt()).abs() < 0.05);
+        assert!((b2.heat_at(&c2, t_after) - 100_000.0_f64.sqrt()).abs() < 0.05);
+        assert!((b2.heat_at(&c3, t_after) - 200_000.0_f64.sqrt()).abs() < 0.05);
         let _ = std::fs::remove_file(path);
     }
 

@@ -27,8 +27,11 @@ from __future__ import annotations
 import asyncio
 import bisect
 import logging
-from datetime import date, timedelta
+import math
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -44,6 +47,7 @@ from signals.market_internals import DERIVED_SERIES, compute_internals
 from signals.regime import fetch_fred_csv
 
 logger = logging.getLogger(__name__)
+_ET = ZoneInfo("America/New_York")
 
 # FRED id -> axis tag. Stored under the FRED id verbatim.
 MACRO_SERIES: dict[str, str] = {
@@ -92,9 +96,11 @@ MACRO_SERIES: dict[str, str] = {
     "WRESBAL": "funding",  # bank reserve balances
 }
 
-# Cboe index -> axis tag. NOT on FRED at any depth (checked 2026-08-11), so these
-# start from the day we begin polling and carry no backfill. Free, keyless, and
-# the only source for the near end of the curve.
+# Cboe vol/correlation/skew indices -> axis tag. NOT on FRED at any depth
+# (checked 2026-08-11). Migrated 2026-12-01 from Cboe's delayed-quotes JSON
+# (Cloudflare Bot Management 403 since 2026-11-20) to Schwab's official
+# market-data API (`$VIX1D`, etc.), which provides batched live/settle quotes
+# AND multi-year daily history for VIX9D/VIX6M/VVIX/SKEW.
 CBOE_SERIES: dict[str, str] = {
     "VIX1D": "vol_term",
     "VIX9D": "vol_term",
@@ -113,6 +119,7 @@ CBOE_SERIES: dict[str, str] = {
     # on 08-11). Typical range is roughly 110-145.
     "SKEW": "tail_risk",
 }
+SCHWAB_VOL_SYMBOLS: dict[str, str] = {idx: f"${idx}" for idx in CBOE_SERIES}
 # ⚠️ DELIBERATELY NOT COLLECTED — checked 2026-08-11, do not "fix" by adding them.
 # `_VXTLT` (bond vol) and `_VXEEM` (EM vol) both serve current_price EXACTLY equal
 # to prev_day_close while simultaneously reporting a real intraday range
@@ -120,7 +127,6 @@ CBOE_SERIES: dict[str, str] = {
 # matches on the same day is not coincidence, and their timestamps carry a
 # different timezone offset and stop ~16:02 ET rather than at the settle. Until
 # that is understood they would ship a wrong LEVEL wearing a confident percentile.
-CBOE_QUOTE_URL = "https://cdn-api.cboe.com/api/global/delayed_quotes/quotes/_{}.json"
 
 # FRED release id -> label. Scheduled events the tape actually reprices on, which
 # is a much shorter list than FRED's ~300 daily releases. Keyed by ID, not name,
@@ -149,7 +155,6 @@ FRED_RELEASE_DATES_URL = "https://api.stlouisfed.org/fred/release/dates"
 # so rather than flooding the agent with a daily "event".
 _EVENT_MAX_DAY_SHARE = 0.5
 
-_CBOE_TIMEOUT = 15.0
 _FRED_API_TIMEOUT = 30.0
 _REFRESH_LIMIT = 15  # daily job: recent observations only
 _BACKFILL_LIMIT = 1_000_000  # fredgraph.csv returns full history; take it all
@@ -209,41 +214,103 @@ def _fetch_rows(
     return [(series_id, obs_date, value) for obs_date, value in observations]
 
 
-def _fetch_cboe(index: str) -> list[tuple[str, str, float]]:
-    """One Cboe index snapshot -> a single row, or [] if the payload is not usable.
+def _get_schwab_market_data() -> Any | None:
+    """Return Schwab market-data provider or None (Schwab is never a hard dep)."""
+    from brokers import factory as broker_factory
 
-    The payload's own ``last_trade_time`` supplies the date: it is ET, the box
-    clock is UTC, and after 20:00 UTC those disagree — dating a session by the
-    box would file the close under tomorrow. A STALE timestamp is harmless (it
-    rewrites the prior session's own value under the prior date — idempotent).
-
-    Both validations below are load-bearing, not defensive noise. These four
-    series are forward-only with no backfill, so a bad row is permanent:
-      - a null/garbage ``last_trade_time`` used to slice to the literal string
-        ``'None'``, which sorts AFTER every real ISO date, so it became the
-        series' latest observation forever while `_as_of` threw it out — the two
-        surfaces then disagreed about the same series.
-      - Cboe emits ``0.0`` placeholders freely elsewhere in this payload
-        (``bid``/``ask``/``iv30``), and a volatility index is never 0 or negative.
-    """
-    # follow_redirects: Cboe moved cdn. -> cdn-api. behind a 307 (~2026-09-23); the
-    # snapshot then failed every night. A future move of the same kind just works.
-    resp = httpx.get(
-        CBOE_QUOTE_URL.format(index), timeout=_CBOE_TIMEOUT, follow_redirects=True
-    )
-    resp.raise_for_status()
-    payload = resp.json()["data"]
-    obs_date = str(payload.get("last_trade_time") or "")[:10]
     try:
-        date.fromisoformat(obs_date)
-        value = float(payload["current_price"])
-    except (TypeError, ValueError):
-        logger.warning("%s: unusable Cboe payload %r", index, payload)
-        return []
-    if value <= 0.0:
-        logger.warning("%s: Cboe returned a non-positive level %r", index, value)
-        return []
-    return [(index, obs_date, value)]
+        return broker_factory.get_market_data_provider("schwab")
+    except Exception as exc:
+        logger.warning("Schwab market data unavailable for vol curve: %s", exc)
+        return None
+
+
+def _fetch_cboe_batch_schwab(
+    indices: list[str],
+) -> dict[str, list[tuple[str, str, float]]]:
+    """Batch-fetch Cboe vol-curve snapshots via Schwab ``get_quotes`` in ONE call.
+
+    In Schwab's ``get_quotes`` response, ``quote["lastPrice"]`` is today's
+    live/settle level while ``quote["closePrice"]`` is the prior session's
+    close. Each observation is dated from ``quote["tradeTime"]`` (epoch ms) in
+    ``America/New_York`` — never the box UTC clock — so post-20:00 UTC runs
+    still file the close under the right trading session.
+
+    Fail-soft: returns ``{}`` if Schwab is not configured or raises, and skips
+    any individual index with missing/zero/NaN price or invalid ``tradeTime``.
+    """
+    if not indices:
+        return {}
+    provider = _get_schwab_market_data()
+    if provider is None:
+        return {}
+    symbols = [SCHWAB_VOL_SYMBOLS.get(idx, f"${idx}") for idx in indices]
+    try:
+        payload = provider.get_raw_quotes_sync(symbols)
+    except Exception:
+        logger.warning("Schwab vol-curve batch quote fetch failed", exc_info=True)
+        return {}
+    if not isinstance(payload, dict):
+        logger.warning("Schwab vol-curve returned non-dict payload: %r", type(payload))
+        return {}
+
+    out: dict[str, list[tuple[str, str, float]]] = {}
+    for index in indices:
+        sym = SCHWAB_VOL_SYMBOLS.get(index, f"${index}")
+        entry = payload.get(sym)
+        quote = entry.get("quote") if isinstance(entry, dict) else None
+        if not isinstance(quote, dict):
+            logger.warning("%s: missing Schwab quote block for %s", index, sym)
+            out[index] = []
+            continue
+        raw_price = quote.get("lastPrice")
+        raw_trade_ms = quote.get("tradeTime")
+        if (
+            raw_price is None
+            or isinstance(raw_price, bool)
+            or raw_trade_ms is None
+            or isinstance(raw_trade_ms, bool)
+        ):
+            logger.warning("%s: unusable Schwab quote payload %r", index, quote)
+            out[index] = []
+            continue
+        try:
+            value = float(raw_price)
+            trade_ms = int(raw_trade_ms)
+        except (TypeError, ValueError):
+            logger.warning("%s: unusable Schwab quote payload %r", index, quote)
+            out[index] = []
+            continue
+        if not math.isfinite(value) or value <= 0.0:
+            logger.warning("%s: Schwab returned non-positive/non-finite level %r", index, value)
+            out[index] = []
+            continue
+        if trade_ms <= 0:
+            logger.warning("%s: Schwab returned non-positive tradeTime %r", index, trade_ms)
+            out[index] = []
+            continue
+        try:
+            obs_date = (
+                datetime.fromtimestamp(trade_ms / 1000.0, tz=UTC)
+                .astimezone(_ET)
+                .date()
+                .isoformat()
+            )
+            date.fromisoformat(obs_date)
+        except (OSError, OverflowError, ValueError):
+            logger.warning("%s: unusable Schwab tradeTime %r", index, trade_ms)
+            out[index] = []
+            continue
+        out[index] = [(index, obs_date, value)]
+    return out
+
+
+def _fetch_cboe(index: str) -> list[tuple[str, str, float]]:
+    """One Cboe vol-curve snapshot via Schwab -> a single row, or [] if unusable."""
+    return _fetch_cboe_batch_schwab([index]).get(index, [])
+
+
+_default_fetch_cboe = _fetch_cboe
 
 
 def refresh_macro_events(
@@ -309,14 +376,47 @@ def refresh_cboe_curve(*, db_path: Path = DEFAULT_MACRO_DB_PATH) -> dict[str, in
     close-time cron overwrites it with the settle — these percentiles rank against
     FRED CLOSING history, so an 11am reading is not comparable to a close. Upsert,
     so only the ORDER of the two writes matters, never the count.
+
+    Uses ONE batched Schwab ``get_quotes`` request in production; falls back to
+    per-index ``_fetch_cboe`` calls when a test monkeypatches ``_fetch_cboe``.
     """
     out: dict[str, int] = {}
+    if _fetch_cboe is _default_fetch_cboe:
+        batch = _fetch_cboe_batch_schwab(list(CBOE_SERIES))
+        for index in CBOE_SERIES:
+            rows = batch.get(index) or []
+            out[index] = upsert_macro(rows, db_path=db_path) if rows else 0
+        return out
     for index in CBOE_SERIES:
         try:
             rows = _fetch_cboe(index)
         except Exception:
             logger.warning("Cboe fetch failed for %s", index, exc_info=True)
             rows = []
+        out[index] = upsert_macro(rows, db_path=db_path) if rows else 0
+    return out
+
+
+def backfill_cboe_curve(*, db_path: Path = DEFAULT_MACRO_DB_PATH) -> dict[str, int]:
+    """Sequential Schwab daily-close history backfill for ``CBOE_SERIES``.
+
+    Respects Schwab's global WAF pacing inside ``get_daily_close_history_sync``.
+    Fail-soft when Schwab is unavailable or any single index fails.
+    """
+    out: dict[str, int] = {index: 0 for index in CBOE_SERIES}
+    provider = _get_schwab_market_data()
+    if provider is None:
+        return out
+    for index in CBOE_SERIES:
+        sym = SCHWAB_VOL_SYMBOLS.get(index, f"${index}")
+        try:
+            observations = provider.get_daily_close_history_sync(sym)
+        except Exception:
+            logger.warning(
+                "Schwab daily history fetch failed for %s (%s)", index, sym, exc_info=True
+            )
+            continue
+        rows = [(index, obs_date, value) for obs_date, value in observations]
         out[index] = upsert_macro(rows, db_path=db_path) if rows else 0
     return out
 
@@ -334,7 +434,7 @@ async def refresh_macro_substrate(*, db_path: Path = DEFAULT_MACRO_DB_PATH) -> i
         fetched[series_id] = len(rows)
         if rows:
             written += upsert_macro(rows, db_path=db_path)
-    cboe = refresh_cboe_curve(db_path=db_path)
+    cboe = await asyncio.to_thread(refresh_cboe_curve, db_path=db_path)
     written += sum(cboe.values())
     fetched.update(cboe)
     try:
@@ -412,6 +512,22 @@ DEPTH_NOTES: dict[str, str] = {
                     "exists here — 2008/2020 credit is not obtainable free, so do not "
                     "go looking for it, and read this axis as calm-vs-recent-years",
     "BAMLC0A0CM": "same ICE truncation as HY OAS — this window has no crisis in it",
+    "VIX1D": "Schwab daily history for $VIX1D covers only a short recent window (~7 sessions), "
+             "so this series is forward-only from our daily snapshots with no multi-year backfill",
+    "COR1M": "Schwab daily history for $COR1M covers only a short recent window (~7 sessions), "
+             "so this series is forward-only from our daily snapshots; use corr_realized_21d for "
+             "multi-year correlation context",
+    "COR3M": "Schwab daily history for $COR3M covers only a short recent window (~7 sessions), "
+             "so this series is forward-only from our daily snapshots; use corr_realized_21d for "
+             "multi-year correlation context",
+    "VIX9D": "multi-year daily settle history (~13-15.5 years) from Schwab/Cboe; earlier years "
+             "do not exist in this store",
+    "VIX6M": "multi-year daily settle history (~13-15.5 years) from Schwab/Cboe; earlier years "
+             "do not exist in this store",
+    "VVIX": "multi-year daily settle history (~13-15.5 years) from Schwab/Cboe; earlier years "
+            "do not exist in this store",
+    "SKEW": "multi-year daily settle history (~13-15.5 years) from Schwab/Cboe; earlier years "
+            "do not exist in this store",
 }
 
 

@@ -32,7 +32,6 @@ const ATTACH_TTL_NS: i64 = 30_000_000_000; // event backrefs live long enough fo
 const RESOLVED_TTL_NS: i64 = 10_000_000_000; // unclaimed codes (meta-gated prints) age out
 const REPAIR_QUEUE_MAX: usize = 10_000;
 const LAG_SAMPLE_MAX: usize = 8192;
-pub const MULTILEG_CODES: &str = "fghijklmnopqrs"; // constants.MULTILEG_CONDITIONS
 const ENRICH_EDGES_NS: [i64; 4] = [10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000];
 const ENRICH_LABELS: [&str; 5] = ["≤10ms", "≤100ms", "≤1s", "≤10s", ">10s"];
 const INDEX_ROOTS: [&str; 7] = ["SPX", "SPXW", "XSP", "VIX", "VIXW", "NDX", "NDXP"];
@@ -251,8 +250,7 @@ impl Matcher {
 // --- the pairing state the spine + sidecar share -------------------------------------------
 
 pub fn is_multileg(cond: &str) -> bool {
-    // Python: `cond in frozenset("fghijklmnopqrs")` — one whole code, exact.
-    cond.len() == 1 && MULTILEG_CODES.contains(cond)
+    crate::print::is_multileg_code(cond)
 }
 
 fn root(sym: &str) -> String {
