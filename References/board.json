@@ -1,5 +1,5 @@
 {
- "updated_at": "2026-12-02",
+ "updated_at": "2026-12-09",
  "lanes": [
   "inbox",
   "founder",
@@ -9,6 +9,17 @@
   "done"
  ],
  "cards": [
+  {
+   "num": 360,
+   "id": "free-schwab-alpaca-opra-oi-refresh-dst-holiday-s",
+   "title": "Free Schwab/Alpaca OPRA OI refresh & DST/holiday-safe GEX cron",
+   "lane": "done",
+   "type": "bug",
+   "priority": "p1",
+   "owner": "agent",
+   "updated_at": "2026-12-09",
+   "notes": "Replaced paused Databento OI refresh with WAF-gated expiry-chunked Schwab get_option_chain ( + ) + Alpaca SPX/SPXW fallback; added holiday/DST-safe oi_refresh.sh and gex_refresh_cron.sh; purged 25 stale (>5td OI) rows from data/gamma_exposure.db."
+  },
   {
    "num": 359,
    "id": "round-6-schwab-vol-curve-migration-13-15y-backfi",

@@ -7,7 +7,7 @@ import logging
 import math
 import threading
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -18,6 +18,7 @@ from brokers.errors import BrokerError
 from brokers.schwab import SchwabError
 from brokers.schwab_auth import create_client
 from brokers.symbol_class import classify_symbol, vendor_symbol
+from imports.option_symbol import parse_occ_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -565,6 +566,143 @@ class SchwabMarketData:
                 continue
             deduped[obs_date] = close
         return sorted(deduped.items())
+
+    def get_option_chain_oi_sync(
+        self,
+        symbol: str,
+        *,
+        allowed_roots: frozenset[str] | None = None,
+        chunk_size: int = 6,
+    ) -> dict[tuple[str, str, str, float], int]:
+        """WAF-gated full option-chain standing OI via expiry-chunked ``get_option_chain``.
+
+        Unfiltered index chains (e.g. ``$SPX`` at 30k+ contracts) exceed Schwab's
+        response-size ceiling and 502. Queries ``get_option_expiration_chain``
+        first, walks expiries in bounded chunks (recursively bisecting any
+        500/502/504 chunk and splitting CALL/PUT on a single-expiry 500/502/504),
+        and returns ``{(root, expiry, cp, strike): oi}`` for ``oi > 0``.
+        """
+        sym = symbol.strip()
+        if not sym:
+            raise BrokerError("Symbol is required")
+        step = max(1, int(chunk_size))
+
+        _waf_gate()
+        exp_resp = self._client.get_option_expiration_chain(sym)
+        _waf_check(exp_resp)
+        exp_payload = exp_resp.json()
+        if not isinstance(exp_payload, dict):
+            raise SchwabError(
+                f"Unexpected option expiration chain response for {sym}: {type(exp_payload)}"
+            )
+
+        exp_dates_set: set[date] = set()
+        for entry in exp_payload.get("expirationList") or []:
+            if not isinstance(entry, dict):
+                continue
+            raw_exp = entry.get("expirationDate")
+            if not raw_exp:
+                continue
+            try:
+                exp_dates_set.add(date.fromisoformat(str(raw_exp).strip()[:10]))
+            except ValueError:
+                continue
+        exp_dates = sorted(exp_dates_set)
+        if not exp_dates:
+            return {}
+
+        def _fetch_chunk(
+            dates: list[date], contract_type: Any = None
+        ) -> list[dict[str, Any]]:
+            _waf_gate()
+            kwargs: dict[str, Any] = {
+                "from_date": dates[0],
+                "to_date": dates[-1],
+            }
+            if contract_type is not None:
+                kwargs["contract_type"] = contract_type
+            resp = self._client.get_option_chain(sym, **kwargs)
+            status = getattr(resp, "status_code", None)
+            if status in (500, 502, 504):
+                if len(dates) > 1:
+                    mid = len(dates) // 2
+                    logger.info(
+                        "Schwab option chain %s (%s..%s, %d expiries) HTTP %s — bisecting",
+                        sym,
+                        dates[0],
+                        dates[-1],
+                        len(dates),
+                        status,
+                    )
+                    return _fetch_chunk(dates[:mid], contract_type) + _fetch_chunk(
+                        dates[mid:], contract_type
+                    )
+                if contract_type is None:
+                    logger.info(
+                        "Schwab option chain %s (%s) HTTP %s — splitting CALL/PUT",
+                        sym,
+                        dates[0],
+                        status,
+                    )
+                    return _fetch_chunk(
+                        dates, Client.Options.ContractType.CALL
+                    ) + _fetch_chunk(dates, Client.Options.ContractType.PUT)
+            _waf_check(resp)
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise SchwabError(
+                    f"Unexpected option chain response for {sym}: {type(data)}"
+                )
+            return [data]
+
+        out: dict[tuple[str, str, str, float], int] = {}
+        for i in range(0, len(exp_dates), step):
+            sub = exp_dates[i : i + step]
+            for payload in _fetch_chunk(sub):
+                for map_key in ("callExpDateMap", "putExpDateMap"):
+                    exp_map = payload.get(map_key)
+                    if not isinstance(exp_map, dict):
+                        continue
+                    for strikes in exp_map.values():
+                        if not isinstance(strikes, dict):
+                            continue
+                        for contracts in strikes.values():
+                            if not isinstance(contracts, list):
+                                continue
+                            for contract in contracts:
+                                if not isinstance(contract, dict):
+                                    continue
+                                raw_oi = contract.get("openInterest")
+                                if raw_oi is None or isinstance(raw_oi, bool):
+                                    continue
+                                try:
+                                    oi_f = float(raw_oi)
+                                except (TypeError, ValueError):
+                                    continue
+                                if not math.isfinite(oi_f) or oi_f <= 0:
+                                    continue
+                                oi = int(oi_f)
+                                if oi <= 0:
+                                    continue
+                                compact = "".join(
+                                    str(contract.get("symbol") or "").split()
+                                )
+                                parsed = parse_occ_symbol(compact)
+                                if parsed is None:
+                                    continue
+                                root = parsed.underlying
+                                if allowed_roots is not None and root not in allowed_roots:
+                                    continue
+                                key = (
+                                    root,
+                                    parsed.expiration.isoformat(),
+                                    parsed.right,
+                                    float(parsed.strike),
+                                )
+                                prev = out.get(key, 0)
+                                if oi > prev:
+                                    out[key] = oi
+        return out
 
     def _fetch_quotes_sync(self, symbols: list[str]) -> dict[str, dict]:
         """Sync inner: call get_quotes, parse regular/extended/quote blocks."""
