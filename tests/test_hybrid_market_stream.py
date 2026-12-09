@@ -7,7 +7,7 @@ network is touched; we assert only the composition + routing wiring.
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -163,9 +163,8 @@ async def test_roll_reseeds_each_child_slice_on_its_own_clock(
     for sym in ("AAPL", "/ESU25", "BTC/USD"):
         hub._quotes[sym] = QuoteState(price=1.0)
 
-    yesterday = date.today() - timedelta(days=1)
-    hub._baseline_date = yesterday
-    hub._crypto._baseline_date = yesterday
+    hub._baseline_date = datetime.now(_ET).date() - timedelta(days=1)
+    hub._crypto._baseline_date = datetime.now(timezone.utc).date() - timedelta(days=1)
     await hub._roll_baselines_if_new_day()
 
     assert ("alpaca", {"AAPL"}, True) in calls
@@ -184,12 +183,17 @@ async def test_roll_reseeds_each_child_slice_on_its_own_clock(
 async def test_roll_does_not_stamp_the_day_when_a_fetch_fails(
     hub: HybridMarketStreamHub, monkeypatch
 ) -> None:
+    called = 0
+
     async def _fail(self, symbols, force=False):
+        nonlocal called
+        called += 1
         return False
 
     monkeypatch.setattr(type(hub._alpaca), "_ensure_baselines", _fail)
     hub._quotes["AAPL"] = QuoteState(price=1.0)
-    yesterday = date.today() - timedelta(days=1)
-    hub._baseline_date = yesterday
+    yesterday_et = datetime.now(_ET).date() - timedelta(days=1)
+    hub._baseline_date = yesterday_et
     await hub._roll_baselines_if_new_day()
-    assert hub._baseline_date == yesterday  # retries next tick
+    assert called == 1
+    assert hub._baseline_date == yesterday_et  # retries next tick
